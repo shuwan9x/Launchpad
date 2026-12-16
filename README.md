@@ -8,7 +8,7 @@
 
 ## 安装
 
-1. 使用 Apple Silicon 芯片、运行 macOS 26 或更高版本的 Mac，请从发布页下载 `Launchpad-1.1.dmg`。
+1. 运行 macOS 26 或更高版本的 Intel 和 Apple Silicon Mac 共用 `Launchpad-1.2.dmg`。v1.1 的安装包仅支持 Apple Silicon。
 2. 打开磁盘映像，把 Launchpad 拖入“应用程序”，再从“应用程序”启动。公开包使用临时签名，未经公证。若系统拦截，请先核实来源和发布页提供的 SHA-256 校验值。
 3. 首次打开会显示权限说明。只想搜索、启动和整理应用，直接点「完成」即可。
 4. 想从程序坞打开启动台，进入「设置 → 关于」，点「在访达中显示以添加到程序坞」，将选中的入口拖到程序坞。
@@ -54,7 +54,7 @@
 
 ## 从源码构建
 
-使用安装了 Xcode 和 macOS 27 SDK 的 Mac，在仓库根目录执行以下命令。脚本默认按本机架构构建。
+使用安装了 Xcode 和 macOS 27 SDK 的 Mac，在仓库根目录执行以下命令。脚本分别编译 x86_64 和 arm64，再合并为 Universal 2。
 
 ```sh
 ./Tests/run.sh
@@ -62,7 +62,7 @@
 ./make-dmg.sh
 ```
 
-默认生成临时签名的 `Launchpad.app` 和 `Launchpad-1.1.dmg`。需要测试辅助程序时，设置 `SIGN_IDENTITY` 为钥匙串中可用的 Apple 代码签名身份，再运行打包脚本。注册和运行仍取决于系统批准与签名条件。
+默认生成临时签名的 `Launchpad.app` 和 `Launchpad-1.2.dmg`。需要测试辅助程序时，设置 `SIGN_IDENTITY` 为钥匙串中可用的 Apple 代码签名身份，再运行打包脚本。注册和运行仍取决于系统批准与签名条件。
 
 ```sh
 security find-identity -v -p codesigning
