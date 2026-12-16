@@ -5,6 +5,14 @@ struct GridMetrics: Equatable {
     static let columnRange = 3...10
     static let rowRange = 2...6
     static let standard = GridMetrics(columns: 7, rows: 4)
+    static let categoryHeight: CGFloat = 46
+    static let categoryGap: CGFloat = 14
+
+    func iconHeight(_ actual: CGFloat, categories: Bool, paged: Bool) -> CGFloat {
+        guard paged, !categories else { return actual }
+        return actual - (Self.categoryHeight + Self.categoryGap) / CGFloat(rows)
+    }
+
     static let iconDragHoldDuration: TimeInterval = 0.30
 
     let columns: Int
@@ -48,6 +56,7 @@ struct StaticGrid: View, Equatable {
     let items: [GridItem]
     let grid: GridMetrics
     let darkLabels: Bool
+    let editing: Bool
     let iconSize: CGFloat
     let cw: CGFloat
     let ch: CGFloat
@@ -55,7 +64,7 @@ struct StaticGrid: View, Equatable {
     static func == (lhs: StaticGrid, rhs: StaticGrid) -> Bool {
         lhs.items.count == rhs.items.count
             && zip(lhs.items, rhs.items).allSatisfy { $0.matchesIconPresentation(of: $1) }
-            && lhs.grid == rhs.grid && lhs.darkLabels == rhs.darkLabels && lhs.iconSize == rhs.iconSize
+            && lhs.grid == rhs.grid && lhs.darkLabels == rhs.darkLabels && lhs.editing == rhs.editing && lhs.iconSize == rhs.iconSize
             && lhs.cw == rhs.cw && lhs.ch == rhs.ch
     }
 
@@ -69,6 +78,8 @@ struct StaticGrid: View, Equatable {
                             if idx < items.count {
                                 IconTile(item: items[idx], size: iconSize)
                                     .environment(\.darkAppLabels, darkLabels)
+                                    .modifier(EditingIcon(item: items[idx], size: iconSize,
+                                                          active: editing, paused: false) { _ in })
                                     .id(items[idx].id)
                             } else {
                                 Color.clear

@@ -1,6 +1,60 @@
 import AppKit
 import SwiftUI
 
+enum PermissionStatus: String {
+    case allowed = "已授权"
+    case denied = "未授权"
+    case unknown = "待确认"
+
+    init(preflight: Int32?) {
+        switch preflight {
+        case 0: self = .allowed
+        case 1: self = .denied
+        default: self = .unknown
+        }
+    }
+}
+
+enum LauncherPermission: String, CaseIterable {
+    // Only preflight our own process. Never request access or probe protected files.
+    func status() -> PermissionStatus {
+        typealias Preflight = @convention(c) (CFString, CFDictionary?) -> Int32
+        guard let handle = dlopen("/System/Library/PrivateFrameworks/TCC.framework/TCC", RTLD_LAZY | RTLD_LOCAL)
+        else { return .unknown }
+        defer { dlclose(handle) }
+        let key = self == .manageApps ? "kTCCServiceSystemPolicyAppBundles" : "kTCCServiceSystemPolicyAllFiles"
+        guard let function = dlsym(handle, "TCCAccessPreflight"),
+              let service = dlsym(handle, key)?.load(as: Optional<Unmanaged<CFString>>.self)?.takeUnretainedValue()
+        else { return .unknown }
+        return PermissionStatus(preflight: unsafeBitCast(function, to: Preflight.self)(service, nil))
+    }
+
+    case manageApps = "Privacy_AppBundles"
+    case protectedData = "Privacy_AllFiles"
+
+    var location: String { "com.apple.settings.PrivacySecurity.extension?" + rawValue }
+
+    func open() {
+        NotificationCenter.default.post(name: .hideLaunchpad, object: nil)
+        LauncherCommands.openSystemSettings(location)
+    }
+
+    static func denied(_ error: Error?) -> Bool {
+        var current = error as NSError?
+        for _ in 0..<5 {
+            guard let issue = current else { break }
+            switch issue.domain {
+            case NSCocoaErrorDomain where [NSFileReadNoPermissionError, NSFileWriteNoPermissionError].contains(issue.code),
+                 NSPOSIXErrorDomain where [Int(EACCES), Int(EPERM)].contains(issue.code),
+                 NSOSStatusErrorDomain where [-54, -5000].contains(issue.code):
+                return true
+            default: current = issue.userInfo[NSUnderlyingErrorKey] as? NSError
+            }
+        }
+        return false
+    }
+}
+
 enum LauncherCommands {
     static let releases = URL(string: "https://github.com/shuwan9x/Launchpad/releases/latest")!
     static let help = URL(string: "https://github.com/shuwan9x/Launchpad#readme")!
@@ -143,7 +197,9 @@ struct AppActionsMenu: View {
         }
         if AppUninstaller.applicationURL(for: app) != nil {
             Button("移到废纸篓…", role: .destructive) {
-                if store.requestUninstall(app) { afterRemoval() }
+                var request = AppRemoval(app, folder: folder)
+                request.confirming = true
+                store.removal = request
             }
         }
     }

@@ -211,3 +211,54 @@ struct LauncherBackdrop: View {
     }
 
 }
+
+/// 原生玻璃直接采样窗口背景，缩略图绘制在材质上方。
+struct LauncherGlassStyle {
+    let intensity: Double
+    init(_ intensity: Double) { self.intensity = min(1, max(0, intensity)) }
+    var regular: Bool { intensity > 0.72 }
+    var alpha: Double { 0.04 + 0.16 * intensity }
+}
+
+struct FolderPreviewGlass: View {
+    @ObservedObject private var settings = SettingsStore.shared
+    var body: some View {
+        GeometryReader { geo in
+            let style = LauncherGlassStyle(settings.glassIntensity)
+            let tint = Color(white: 0.25, opacity: style.alpha)
+            Color.clear.glassEffect(style.regular ? .regular.tint(tint) : .clear.tint(tint), in: RoundedRectangle(
+                cornerRadius: geo.size.width * 0.245, style: .continuous))
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipShape(RoundedRectangle(cornerRadius: geo.size.width * 0.245, style: .continuous))
+                .compositingGroup()
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+extension View {
+    func lightPanelGlass(radius: CGFloat = 34, opacity: Double = 0.42) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return background(.white.opacity(opacity), in: shape)
+            .glassEffect(.regular, in: shape)
+            .environment(\.colorScheme, .light)
+            .shadow(color: .black.opacity(0.16), radius: 18, y: 8)
+    }
+}
+
+/// 网格在底层统一虚化，标题和面板保留背后图标的颜色。
+struct FolderGlass: View {
+    let radius: CGFloat
+    var intensity: Double = 0.8
+    @Environment(\.accessibilityReduceTransparency) private var opaque
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        shape.fill(opaque ? Color(white: 0.4) : .white.opacity(0.045 + 0.06 * min(1, max(0, intensity))))
+            .glassEffect(.clear, in: shape)
+            .overlay(shape.strokeBorder(
+                LinearGradient(colors: [.white.opacity(0.70), .white.opacity(0.16), .white.opacity(0.38)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8))
+            .allowsHitTesting(false)
+    }
+}

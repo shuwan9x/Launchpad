@@ -192,8 +192,16 @@ enum FuzzySearch {
     /// 整条查询的相关度；nil = 不匹配。多个关键词用空白分隔，需全部命中。
     static func relevance(query: String, name: String, path: String?,
                           bundleID: String?, category: String?) -> Int? {
-        let terms = query.split(whereSeparator: { $0.isWhitespace })
+        relevance(terms: terms(for: query), name: name, path: path, bundleID: bundleID, category: category)
+    }
+
+    static func terms(for query: String) -> [String] {
+        query.split(whereSeparator: { $0.isWhitespace })
             .map { fold(String($0)) }.filter { !$0.isEmpty }
+    }
+
+    static func relevance(terms: [String], name: String, path: String? = nil,
+                          bundleID: String? = nil, category: String? = nil) -> Int? {
         guard !terms.isEmpty else { return nil }
         let k = keys(name: name, path: path, bundleID: bundleID, category: category)
         var total = 0

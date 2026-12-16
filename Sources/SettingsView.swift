@@ -8,7 +8,18 @@ struct SettingsView: View {
     @ObservedObject var store: LaunchpadStore
     var onClose: () -> Void
 
-    @State private var tab = SettingsTab.general
+    @State private var tab: SettingsTab
+    @State private var statuses: [LauncherPermission: PermissionStatus] = [:]
+    @State private var refreshID = 0
+
+    init(settings: SettingsStore, store: LaunchpadStore, onClose: @escaping () -> Void) {
+        self.settings = settings
+        self.store = store
+        self.onClose = onClose
+        _tab = State(initialValue: UserDefaults.standard.bool(forKey: Self.guideKey) ? .general : .permissions)
+    }
+
+    static let guideKey = "didPresentPermissionsGuide.v1"
 
     private func translated(_ key: String) -> String { settings.interfaceLanguage.text(key) }
 
@@ -17,39 +28,48 @@ struct SettingsView: View {
         case appearance = "外观"
         case layout = "布局"
         case applications = "应用"
+        case permissions = "权限"
         case about = "关于"
     }
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                Color.black.opacity(LauncherPanelStyle.backdropOpacity)
+                Color.black.opacity(0.26)
                     .ignoresSafeArea()
                     .onTapGesture { onClose() }
 
                 VStack(spacing: 0) {
                     header
 
-                    Picker("设置分类", selection: $tab) {
-                        ForEach(SettingsTab.allCases, id: \.self) { Text(translated($0.rawValue)).tag($0) }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
+                    tabs
 
                     ScrollView {
                         settingsContent
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(16)
+                            .padding(.horizontal, 20)
+                            .padding(.vertical, 14)
                     }
+                    .scrollIndicators(.hidden)
                     .id(tab)
-                    .frame(height: min(410, max(160, geo.size.height - 130)))
+                    .frame(height: min(385, max(140, geo.size.height - 194)))
+                    Divider()
+                    HStack {
+                        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "开发版"
+                        Text("Launchpad  \(version)").font(.callout).foregroundStyle(.secondary)
+                        Spacer()
+                        Button(translated("完成"), action: onClose)
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.regular)
+                    }
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 12)
+                    .background(.white.opacity(0.25))
                 }
-                .frame(width: min(510, max(0, geo.size.width - 24)))
-                .environment(\.colorScheme, .dark)
-                .clipShape(LauncherPanelStyle.shape)
-                .launcherPanelGlass(intensity: CGFloat(settings.glassIntensity))
+                .frame(width: min(538, max(0, geo.size.width - 24)))
+                .tint(.blue)
+                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+                .lightPanelGlass(radius: 20, opacity: 0.68)
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
@@ -67,30 +87,86 @@ struct SettingsView: View {
                 layoutSettings
             case .applications:
                 applicationSettings
+            case .permissions:
+                permissionSettings
+                    .onAppear { UserDefaults.standard.set(true, forKey: Self.guideKey) }
+                    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                        refreshID += 1
+                    }
+                    .task(id: refreshID) {
+                        let result = await Task.detached(priority: .userInitiated) {
+                            Dictionary(uniqueKeysWithValues: LauncherPermission.allCases.map { ($0, $0.status()) })
+                        }.value
+                        if !Task.isCancelled { statuses = result }
+                    }
             case .about:
                 aboutSettings
             }
         }
     }
 
+    private var permissionSettings: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("打开、搜索和排列 App 无需以下权限。暂时不用卸载功能，可点“完成”跳过。")
+                .fixedSize(horizontal: false, vertical: true)
+            section("按需授权") {
+                HelperSettings()
+                permissionRow("应用管理", "卸载 App 时，若系统阻止修改其他应用，可在此授权。", .manageApps)
+                permissionRow("完全磁盘访问权限", "仅在清理受保护数据被拒绝时考虑。此权限可访问其他私人文件，请谨慎开启。", .protectedData)
+            }
+            Text("在“隐私与安全性”中打开 Launchpad 的开关。若列表中没有它，点“＋”添加当前的 Launchpad.app。按系统提示重新打开后，再重试原操作。")
+                .font(.callout).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("在访达中定位当前 Launchpad.app") {
+                NotificationCenter.default.post(name: .hideLaunchpad, object: nil)
+                LauncherCommands.reveal(Bundle.main.bundleURL)
+            }.buttonStyle(.link)
+        }
+    }
+
+    private func permissionRow(_ title: String, _ detail: String, _ permission: LauncherPermission) -> some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(title).fontWeight(.medium)
+                    if let status = statuses[permission] {
+                        let granted = status == .allowed
+                        Label(status.rawValue, systemImage: granted ? "checkmark.circle.fill" :
+                                (status == .denied ? "minus.circle" : "questionmark.circle"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(granted ? Color(red: 0.04, green: 0.43, blue: 0.23) : Color.secondary)
+                            .padding(.horizontal, 7).padding(.vertical, 3)
+                            .background((granted ? Color.green : Color.gray).opacity(0.12), in: Capsule())
+                            .fixedSize()
+                    }
+                }
+                Text(detail).font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            Button(statuses[permission] == .allowed ? "管理权限 ↗" : "前往设置 ↗") { permission.open() }
+                .accessibilityLabel("打开" + title + "设置")
+        }
+    }
+
     @ViewBuilder
     private var generalSettings: some View {
         section("窗口与页面") {
-            Picker("界面语言", selection: $settings.interfaceLanguage) {
+            menuRow("界面语言", selection: $settings.interfaceLanguage) {
                 ForEach(LauncherLanguage.allCases, id: \.self) { Text(translated($0.title)).tag($0) }
             }
             toggleRow("开机自动启动", isOn: Binding(get: { settings.launchAtLogin }, set: confirmLoginItem))
             toggleRow("打开时返回第一页", isOn: $settings.returnToFirstPage)
                 .disabled(!settings.multiPage)
             if settings.returnToFirstPage {
-                Picker("返回首页前的闲置时间", selection: $settings.returnHomeDelay) {
+                menuRow("返回首页前的闲置时间", selection: $settings.returnHomeDelay) {
                     ForEach(ReturnHomeDelay.allCases, id: \.self) { Text(translated($0.title)).tag($0) }
                 }
             }
             toggleRow("显示菜单栏图标", isOn: $settings.showMenuBarIcon)
             toggleRow("窗口置顶显示", isOn: $settings.alwaysOnTop)
             toggleRow("点击窗口外自动隐藏", isOn: $settings.autoHideOnOutsideClick)
-            Picker("显示位置", selection: $settings.displayTarget) {
+            menuRow("显示位置", selection: $settings.displayTarget) {
                 ForEach(DisplayTarget.allCases, id: \.self) { Text(translated($0.title)).tag($0) }
             }
         }
@@ -98,10 +174,10 @@ struct SettingsView: View {
             ShortcutSettingsRow(title: "打开或关闭启动台", value: $settings.toggleShortcut, global: true)
             ShortcutSettingsRow(title: "上一页", value: $settings.previousShortcut)
             ShortcutSettingsRow(title: "下一页", value: $settings.nextShortcut)
-            Picker("触发角", selection: $settings.launchCorner) {
+            menuRow("触发角", selection: $settings.launchCorner) {
                 ForEach(LaunchCorner.allCases, id: \.self) { Text(translated($0.title)).tag($0) }
             }
-            Picker("捏合手势", selection: $settings.pinchMode) {
+            menuRow("捏合手势", selection: $settings.pinchMode) {
                 ForEach(PinchMode.allCases, id: \.self) { Text(translated($0.title)).tag($0) }
             }
             toggleRow("唤醒后重新注册手势", isOn: $settings.restoreGestureOnWake)
@@ -114,7 +190,7 @@ struct SettingsView: View {
     @ViewBuilder
     private var appearanceSettings: some View {
         section("背景") {
-            Picker("背景类型", selection: $settings.backgroundMode) {
+            menuRow("背景类型", selection: $settings.backgroundMode) {
                 ForEach(LauncherBackgroundMode.allCases, id: \.self) { Text(translated($0.title)).tag($0) }
             }
             if settings.backgroundMode == .image {
@@ -137,7 +213,7 @@ struct SettingsView: View {
                 SmoothSlider(title: "液态玻璃强度", value: settings.glassIntensity,
                              range: 0...1, step: 0.01, suffix: "%", scale: 100) { settings.glassIntensity = $0 }
             }
-            Picker("图标名称颜色", selection: $settings.labelColor) {
+            menuRow("图标名称颜色", selection: $settings.labelColor) {
                 ForEach(LauncherLabelColor.allCases, id: \.self) { Text(translated($0.title)).tag($0) }
             }
             toggleRow("显示分类栏", isOn: $settings.showCategories)
@@ -311,31 +387,70 @@ struct SettingsView: View {
         .buttonStyle(.plain)
     }
 
+    private var tabs: some View {
+        HStack(spacing: 2) {
+            ForEach(SettingsTab.allCases, id: \.self) { item in
+                Button { tab = item } label: {
+                    Text(translated(item.rawValue))
+                        .font(.system(size: 13, weight: item == tab ? .semibold : .regular))
+                        .frame(maxWidth: .infinity, minHeight: 28)
+                        .background {
+                            if item == tab {
+                                RoundedRectangle(cornerRadius: 7).fill(.white.opacity(0.93))
+                                    .shadow(color: .black.opacity(0.12), radius: 2, y: 1)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(item == tab ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(.black.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 20)
+        .padding(.bottom, 4)
+    }
+
+    private func menuRow<Value: Hashable, Choices: View>(_ title: String, selection: Binding<Value>,
+                                                        @ViewBuilder choices: () -> Choices) -> some View {
+        HStack {
+            Text(translated(title))
+            Spacer()
+            Picker(translated(title), selection: selection, content: choices)
+                .labelsHidden().pickerStyle(.menu).fixedSize()
+        }
+    }
+
     private var header: some View {
         HStack {
-            Image(systemName: "gearshape.fill")
-                .foregroundStyle(.primary)
             Text("设置")
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(.primary)
             Spacer()
-            CircleXButton(action: onClose)
+            CircleXButton(action: onClose).accessibilityLabel("关闭设置")
         }
         .padding(.horizontal, 20)
-        .padding(.vertical, 12)
-        .overlay(
-            Rectangle().frame(height: 1).foregroundColor(.white.opacity(0.12)),
-            alignment: .bottom
-        )
+        .padding(.top, 17)
+        .padding(.bottom, 12)
     }
 
     @ViewBuilder
     private func section<C: View>(_ title: String, @ViewBuilder content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(translated(title))
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 8) { content() }
+            VStack(alignment: .leading, spacing: 0) {
+                Group(subviews: content()) { rows in
+                    ForEach(rows) { row in
+                        if row.id != rows.first?.id { Divider() }
+                        row.frame(minHeight: 24, alignment: .leading).padding(.vertical, 8)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .background(.white.opacity(0.46), in: RoundedRectangle(cornerRadius: 11))
         }
     }
 
@@ -436,7 +551,8 @@ private struct ShortcutSettingsRow: View {
             Button(monitor != nil ? SettingsStore.shared.interfaceLanguage.text("按下组合键…")
                    : value?.title ?? SettingsStore.shared.interfaceLanguage.text("录制快捷键"),
                    action: record)
-            Button("清除") { stop(); value = nil }
+            CircleXButton { stop(); value = nil }
+                .accessibilityLabel("清除快捷键")
                 .disabled(value == nil && monitor == nil)
         }
         .onDisappear(perform: stop)

@@ -29,6 +29,24 @@ private func autoScrollGrid(by dy: CGFloat) -> CGFloat {
     return origin.y - oldY
 }
 
+enum GridDrop {
+    static let dwell: TimeInterval = 0.18
+    static func overCenter(dx: CGFloat, dy: CGFloat, icon: CGFloat, held: Bool) -> Bool {
+        let radius = icon * (held ? 0.46 : 0.33)
+        return hypot(dx, dy) <= radius
+    }
+
+    // 指针在两格之间时按目标的左右半区插入，避免触碰格线就反复交换。
+    static func gap(current: Int, slot: Int, dx: CGFloat, width: CGFloat,
+                    columns: Int, last: Int) -> Int {
+        let sameRow = current / columns == slot / columns
+        var next = slot
+        if sameRow && slot > current && dx < -width * 0.09 { next -= 1 }
+        if sameRow && slot < current && dx > width * 0.09 { next += 1 }
+        return min(max(0, next), max(0, last))
+    }
+}
+
 /// 可拖拽网格
 /// - 多页：按设置固定行列、整块在可用区域内上下左右居中
 /// - 单页：按应用数量动态增行，超高时可滚动
@@ -63,8 +81,7 @@ struct DraggableGrid: View {
     @State private var lastDragSize: CGSize = .zero
     @State private var lastDragRows: Int = GridMetrics.standard.rows
     @State private var dragPoint: CGPoint = .zero
-    @State private var lastPoint: CGPoint = .zero
-    @State private var dragVelocity: CGFloat = 0
+    @State private var grabOffset: CGSize = .zero
     @State private var insertIndex: Int = 0
     @State private var hoverID: String?
     @State private var hoverSince: Date?
@@ -81,7 +98,8 @@ struct DraggableGrid: View {
     /// 结果把每一次单击都拦掉（图标与文件夹都点不开）。
     @State private var suppressNextTap = false
 
-    private let ticker = Timer.publish(every: 0.05, on: .main, in: .common).autoconnect()
+    @State private var ticker = Timer.publish(every: 0.05, on: .main, in: .common)
+    @State private var timerConnection: Cancellable?
 
     private var jelly: CGFloat { CGFloat(settings.jellyStrength) }
     private var iconSize: CGFloat { CGFloat(settings.iconSize) }
@@ -157,31 +175,10 @@ struct DraggableGrid: View {
         return r * cols + c
     }
 
-    /// 合并目标判定：拖到「已有文件夹」加入，拖到「另一个程序」新建文件夹。
-    /// 命中框严格限制在目标图标本体的矩形内（略留一点外扩方便触发），
-    /// 不会像圆形半径那样在格子边缘甚至相邻格误命中。
-    /// 位置一律用拖动前的原始布局，不受补位影响。
-    private func hoverTarget(at p: CGPoint, drag: String, size: CGSize, rows: Int) -> String? {
-        // 文件夹本身不参与合并（不支持文件夹嵌套）
-        if let dragged = pageItems.first(where: { $0.id == drag }), dragged.isFolder {
-            return nil
-        }
-        let cw = size.width / CGFloat(cols)
-        let ch = size.height / CGFloat(rows)
-        let icon = GridMetrics.displayIcon(iconSize: iconSize, cellWidth: cw, cellHeight: ch)
-        // 给图标留出少量命中余量，并限制在当前格子的有效范围内。
-        let half = min(icon / 2 + 14, cw / 2, ch / 2)
-        var best: (String, CGFloat)?
-        for (idx, gi) in pageItems.enumerated() where gi.id != drag && !gi.isEmptySlot {
-            let c = center(for: idx, size: size, rows: rows)
-            let iconY = c.y - 16          // 与命中层 .offset(y: -16) 对齐
-            let dx = abs(p.x - c.x), dy = abs(p.y - iconY)
-            if dx <= half, dy <= half {
-                let d = hypot(dx, dy)
-                if best == nil || d < best!.1 { best = (gi.id, d) }
-            }
-        }
-        return best?.0
+    private func displaySize(_ size: CGSize, rows: Int) -> CGFloat {
+        let height = settings.grid.iconHeight(size.height / CGFloat(rows),
+                                             categories: settings.showCategories, paged: settings.multiPage)
+        return GridMetrics.displayIcon(iconSize: iconSize, cellWidth: size.width / CGFloat(cols), cellHeight: height)
     }
 
     // MARK: - 外层：居中 + 可滚动
@@ -220,10 +217,7 @@ struct DraggableGrid: View {
     private func gridContent(size s: CGSize, rows: Int) -> some View {
         let ord = displayOrder(rows: rows)
         // 格子尺寸固定；图标只在自己的格子里按 iconSize 缩放
-        let shownIcon = GridMetrics.displayIcon(
-            iconSize: iconSize, cellWidth: s.width / CGFloat(cols),
-            cellHeight: s.height / CGFloat(rows)
-        )
+        let shownIcon = displaySize(s, rows: rows)
         let itemMap: [String: GridItem] = Dictionary(
             uniqueKeysWithValues: pageItems.map { ($0.id, $0) }
         )
@@ -240,27 +234,21 @@ struct DraggableGrid: View {
                         || mergeAnimating
 
                     ZStack {
-                        // 合并预览：灰色轮廓初现 → 有限放大到 1.18（不循环）
-                        if hoverID == id, dragging {
-                            RoundedRectangle(cornerRadius: shownIcon * 0.2237 + 4,
-                                             style: .continuous)
-                                .fill(Color.gray.opacity(hoverArmed ? 0.30 : 0.16))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: shownIcon * 0.2237 + 4,
-                                                     style: .continuous)
-                                        .stroke(Color.gray.opacity(hoverArmed ? 0.95 : 0.5),
-                                                lineWidth: 2)
-                                )
-                                .frame(width: shownIcon + 8, height: shownIcon + 8)
-                                .scaleEffect(hoverArmed ? 1.10 : 0.90)
-                                .opacity(hoverArmed ? 1 : 0.45)
-                                .animation(LauncherMotion.selection, value: hoverArmed)
-                                .offset(y: -14)
+                        let preview = hoverID == id && hoverArmed && dragging && drawsIcons
+                        let folder = item.isFolderTile
+                        if preview && !folder {
+                            FolderPreviewGlass()
+                                .frame(width: shownIcon * 1.02, height: shownIcon * 1.02)
+                                .offset(y: -16.5)
+                                .transition(.scale(scale: 0.76).combined(with: .opacity))
                         }
 
-                        if drawsIcons || dragging {
+                        if drawsIcons {
                             IconTile(item: item, size: shownIcon)
-                                .scaleEffect(hoverID == id && hoverArmed ? 1.0 : push)
+                                .transition(.identity)
+                                .scaleEffect(folder ? 1 : (preview ? 0.94 : push))
+                                .opacity(preview ? 0.58 : 1)
+                                .animation(LauncherMotion.selection, value: preview)
                         }
 
                         // 命中层只覆盖图标本体：标签文字、格子空白都不触发
@@ -283,9 +271,18 @@ struct DraggableGrid: View {
                                 }
                                 activate(item)
                             }
-                            .gesture(dragGesture(for: item, size: s, rows: rows))
+                            .simultaneousGesture(LongPressGesture(minimumDuration: GridMetrics.iconDragHoldDuration)
+                                .onEnded { _ in
+                                    if !store.isFiltering { store.beginEditing() }
+                                })
+                            .simultaneousGesture(dragGesture(for: item, size: s, rows: rows))
                     }
                     .frame(width: s.width / CGFloat(cols), height: s.height / CGFloat(rows))
+                    .modifier(EditingIcon(item: item, size: shownIcon,
+                        active: store.isEditingIcons && drawsIcons && !(hoverID == id && hoverArmed),
+                        paused: store.removal != nil) { app in
+                            store.removal = AppRemoval(app)
+                        })
                     // 用 offset 把格子左上角移到目标位置（不用 .position，
                     // 它会让每个格子占据整个网格，后层会吃掉前层点击）。
                     .offset(x: c.x - s.width / CGFloat(cols) / 2,
@@ -296,47 +293,37 @@ struct DraggableGrid: View {
                                value: ord)
 
                     .contextMenu { contextMenu(for: item) }
-                    .overlay(alignment: .topLeading) {
-                        if store.isEditingIcons, case .app(let app) = item,
-                           AppUninstaller.applicationURL(for: app) != nil {
-                            Button {
-                                _ = store.requestUninstall(app)
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 18))
-                                    .foregroundStyle(.white, .red)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("移到废纸篓")
-                        }
-                    }
+
                 }
             }
 
             if let d = dragID, let item = itemMap[d] {
-                let tilt = min(max(dragVelocity / 26, -8), 8)
                 IconTile(item: item, size: shownIcon, showLabel: false)
-                    .scaleEffect(x: (1.10 + abs(tilt) * 0.004) * (absorbing ? 0.32 : 1),
-                                 y: (1.10 - abs(tilt) * 0.003) * (absorbing ? 0.32 : 1))
-                    .rotationEffect(.degrees(Double(tilt)))
+                    .modifier(EditingIcon(item: item, size: shownIcon, active: store.isEditingIcons,
+                                          paused: dropping, floating: true) { _ in })
+                    .scaleEffect(absorbing ? 0.22 : (dropping ? 1 : 1.09))
                     .opacity(absorbing ? 0 : 1)
-                    .shadow(color: .black.opacity(0.5), radius: 16, y: 10)
-                    .position(x: dragPoint.x, y: dragPoint.y - 15)
+                    .shadow(color: .black.opacity(0.36), radius: 10, y: 6)
+                    .position(x: dragPoint.x, y: dragPoint.y - 16.5)
                     .allowsHitTesting(false)
                     .zIndex(50)
             }
         }
         .frame(width: s.width, height: s.height, alignment: .topLeading)
         .coordinateSpace(name: "grid")
+        .onChange(of: dragID != nil, initial: true) { _, active in
+            timerConnection?.cancel()
+            timerConnection = active ? ticker.connect() : nil
+        }
+        .onDisappear {
+            timerConnection?.cancel()
+            timerConnection = nil
+        }
         .onReceive(ticker) { _ in
             let now = Date()
-            // 拖到普通程序上停留 0.22s 才新建文件夹；
-            // 快速划过只排序，停住才合并。armed 之前已有浅灰轮廓作提示。
-            if let h = hoverID, !hoverArmed, let since = hoverSince,
-               dragID != nil,
-               !(pageItems.first(where: { $0.id == h })?.isFolder ?? false),
-               now.timeIntervalSince(since) >= 0.22 {
-                hoverArmed = true
+            if hoverID != nil, !hoverArmed, let since = hoverSince,
+               dragID != nil, !dropping, now.timeIntervalSince(since) >= GridDrop.dwell {
+                withAnimation(LauncherMotion.selection) { hoverArmed = true }
             }
             // 单页模式：拖到上/下边缘时持续自动滚动，直到离开边缘或松手。
             // 滚动量换算回网格坐标重算落点，让其它图标继续顺次补位，
@@ -377,7 +364,13 @@ struct DraggableGrid: View {
         }
         .onChange(of: page) { _, _ in
             // 记录跨页时刻；之后若手势被系统打断，用短兜底快速收尾
-            if dragID != nil { crossPageAt = Date() }
+            if let dragID {
+                crossPageAt = Date()
+                hoverID = nil
+                hoverArmed = false
+                hoverSince = nil
+                insertIndex = pageItems.firstIndex { $0.id == dragID } ?? 0
+            }
         }
         .onChange(of: pageItems.count) { _, _ in
             // 跨页拖动期间（先切页、再 relocate）当前页数量会短暂变化，
@@ -435,8 +428,9 @@ struct DraggableGrid: View {
                     // 长按达成只是拖拽门槛，不写任何状态：
                     // 普通单击也会走到这里，写状态会误吞点击
                     break
-                case .second(_, let drag):
-                    if let drag {
+                case .second(true, let drag):
+                    if !store.isFiltering { store.beginEditing() }
+                    if let drag, dragID != nil || hypot(drag.translation.width, drag.translation.height) > 3 {
                         applyDragChange(drag, item: item, size: size, rows: rows)
                     }
                 default:
@@ -446,7 +440,7 @@ struct DraggableGrid: View {
             .onEnded { value in
                 switch value {
                 case .second(_, let drag):
-                    if drag != nil { applyDragEnd(item: item, size: size, rows: rows) }
+                    if drag != nil && dragID != nil { applyDragEnd(item: item, size: size, rows: rows) }
                     else if !store.isFiltering { store.isEditingIcons = true }
                 case .first(true):
                     if !store.isFiltering { store.isEditingIcons = true }
@@ -463,57 +457,57 @@ struct DraggableGrid: View {
         suppressNextTap = true     // 真的开始拖动了，抑制松手时可能被误发的 tap
         lastDragSize = size
         lastDragRows = rows
-        let p = v.location
+        let original = pageItems.firstIndex { $0.id == item.id } ?? 0
         if dragID == nil {
+            let start = center(for: original, size: size, rows: rows)
+            grabOffset = CGSize(width: start.x - v.startLocation.x, height: start.y - v.startLocation.y)
             dragID = item.id
             draggedID = item.id
-            dragPoint = p
-            lastPoint = p
-            insertIndex = pageItems.firstIndex(where: { $0.id == item.id }) ?? 0
+            insertIndex = original
             hoverID = nil
             hoverArmed = false
             hoverSince = nil
         }
-        dragVelocity = p.x - lastPoint.x
-        lastPoint = p
+        // 位置使用被拖图标的中心，不随按住图标的具体部位偏移。
+        let p = CGPoint(x: v.location.x + grabOffset.width, y: v.location.y + grabOffset.height)
         dragPoint = p
         lastDragTime = Date()
 
-        // 被拖项在原始布局中的位置
-        let origIndex = pageItems.firstIndex(where: { $0.id == item.id }) ?? 0
-        let rawSlot = slot(at: p, size: size, rows: rows)
-        let othersCount = pageItems.count - 1
-        // 合并判定始终基于「拖动前的原始布局」，不受补位影响
-        let canGroup = !settings.optionToGroup || NSEvent.modifierFlags.contains(.option)
-        let hit = canGroup ? hoverTarget(at: p, drag: item.id, size: size, rows: rows) : nil
-
-        if let h = hit {
-            let targetIsFolder = pageItems.first(where: { $0.id == h })?.isFolder ?? false
-            if hoverID != h {
-                hoverID = h
+        let index = slot(at: p, size: size, rows: rows)
+        let c = center(for: index, size: size, rows: rows)
+        let dx = p.x - c.x
+        let option = settings.optionToGroup && NSEvent.modifierFlags.contains(.option)
+        let order = displayOrder(rows: rows)
+        let candidate = index < order.count ? order[index] : gapID
+        let eligible = !item.isFolder && (!settings.optionToGroup || option) &&
+            candidate != gapID && candidate != item.id &&
+            pageItems.contains { $0.id == candidate && !$0.isEmptySlot }
+        if eligible && GridDrop.overCenter(dx: dx, dy: p.y - c.y,
+                icon: displaySize(size, rows: rows), held: hoverID == candidate && hoverArmed) {
+            if hoverID != candidate {
+                hoverID = candidate
                 hoverSince = Date()
-                // 拖到已有文件夹：立刻进入合并态（最容易触发）
-                // 拖到普通程序：短暂停留才新建文件夹，避免排序划过时误合并
-                hoverArmed = targetIsFolder || (settings.optionToGroup && NSEvent.modifierFlags.contains(.option))
+                hoverArmed = option
             }
-            // 指针进入目标图标本体即冻结补位：空位放回被拖项原位，
-            // 所有其它图标（含目标文件夹）保持原始位置不被挤走。
-            // 判定用原始布局、显示也是原始布局，两者自洽不会抖。
-            // hoverArmed 只决定松手时是「合并」还是「排序」。
-            insertIndex = origIndex
         } else {
-            hoverID = nil
-            hoverSince = nil
-            hoverArmed = false
-            insertIndex = settings.optionToGroup && NSEvent.modifierFlags.contains(.option)
-                ? origIndex : min(rawSlot, othersCount)
+            if hoverID != nil {
+                withAnimation(LauncherMotion.selection) {
+                    hoverID = nil
+                    hoverArmed = false
+                    hoverSince = nil
+                }
+            }
+            if !option && !store.freeLayout {
+                insertIndex = GridDrop.gap(current: insertIndex, slot: index, dx: dx,
+                    width: size.width / CGFloat(cols), columns: cols, last: pageItems.count - 1)
+            }
         }
 
         // 边缘吸附：多页左右翻页交给外层；单页上下自动滚动由 ticker 驱动
         let edge: DragEdge?
         if settings.multiPage {
-            if p.x < 44 { edge = .left }
-            else if p.x > size.width - 44 { edge = .right }
+            if v.location.x < 44 { edge = .left }
+            else if v.location.x > size.width - 44 { edge = .right }
             else { edge = nil }
         } else {
             if p.y < 44 { edge = .up }
@@ -547,11 +541,10 @@ struct DraggableGrid: View {
         }
         let mergeTarget = hoverArmed ? hoverID : nil
         let cancelSort = mergeTarget == nil && settings.optionToGroup && NSEvent.modifierFlags.contains(.option)
-        // 冻结补位时 insertIndex 是「被拖项原位」，若没合并就不能拿它当排序落点，
-        // 否则图标会弹回原处。按指针所在格重新算落点。
-        let rawSlot = cancelSort ? (pageItems.firstIndex(where: { $0.id == d }) ?? 0)
-            : slot(at: dragPoint, size: size, rows: rows)
-        let sortAt = mergeTarget == nil ? min(rawSlot, pageItems.count - 1) : insertIndex
+        let rawSlot = slot(at: dragPoint, size: size, rows: rows)
+        let sortAt = cancelSort ? (pageItems.firstIndex { $0.id == d } ?? 0)
+            : (hoverID != nil && mergeTarget == nil ? min(rawSlot, max(0, pageItems.count - 1)) : insertIndex)
+        let mergeSlot = mergeTarget.flatMap { displayOrder(rows: rows).firstIndex(of: $0) }
         let ord = order(insertAt: sortAt, drag: d)
         let finalIndex = store.freeLayout ? rawSlot : (ord.firstIndex(of: d) ?? 0)
         let ch = size.height / CGFloat(rows)
@@ -560,26 +553,21 @@ struct DraggableGrid: View {
             x: (CGFloat(finalIndex % cols) + 0.5) * cw,
             y: (CGFloat(finalIndex / cols) + 0.5) * ch
         )
-        // 合并时让被拖图标吸入目标图标本体（而不是自己排序后的落点）
-        if let t = mergeTarget,
-           let ti = pageItems.firstIndex(where: { $0.id == t }) {
-            // 图标本体在格子中心偏上 16pt，吸入点对齐它才不会「飞到图标下方」
-            target = CGPoint(x: (CGFloat(ti % cols) + 0.5) * cw,
-                             y: (CGFloat(ti / cols) + 0.5) * ch - 16)
+        if let ti = mergeSlot {
+            target = center(for: ti, size: size, rows: rows)
         }
 
         let merging = mergeTarget != nil
         dropping = true
         withAnimation(LauncherMotion.drop(merging: merging), completionCriteria: .logicallyComplete) {
             dragPoint = target
-            dragVelocity = 0
             absorbing = merging
         } completion: {
             guard dropping, dragID == d else { return }
             if let target = mergeTarget {
                 mergeAnimating = true
                 withAnimation(LauncherMotion.reflow, completionCriteria: .logicallyComplete) {
-                    _ = store.merge(dragID: d, onto: target)
+                    _ = store.merge(dragID: d, onto: target, destination: mergeSlot.map { $0 + (settings.multiPage ? page * store.pageSize : 0) })
                 } completion: {
                     mergeAnimating = false
                 }
@@ -603,6 +591,7 @@ struct DraggableGrid: View {
         switch item {
         case .empty: break
         case .app(let a):
+            guard !store.isEditingIcons else { return }
             AppLauncher.launch(a)
         case .folder(let name, let items):
             onOpenFolder(name, items)
@@ -627,11 +616,16 @@ struct DraggableGrid: View {
         alert.messageText = "重命名文件夹"
         alert.addButton(withTitle: "确定")
         alert.addButton(withTitle: "取消")
-        let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
-        tf.stringValue = old
-        alert.accessoryView = tf
+        let tf = folderNameInput(old, in: alert)
         if LauncherCommands.runDialog(alert) == .alertFirstButtonReturn {
             store.renameFolder(old, to: tf.stringValue)
         }
+    }
+}
+
+private extension GridItem {
+    var isFolderTile: Bool {
+        if case .folder = self { return true }
+        return false
     }
 }

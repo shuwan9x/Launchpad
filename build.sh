@@ -36,10 +36,11 @@ cat > Launchpad.app/Contents/Info.plist <<'PLIST'
     <key>CFBundleExecutable</key><string>Launchpad</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>AppIcon.icns</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleShortVersionString</key><string>1.1</string>
+    <key>CFBundleVersion</key><string>2</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSAppleEventsUsageDescription</key><string>仅在你选择通过访达卸载时，请求访达将选中的应用移到废纸篓。</string>
     <key>LSUIElement</key><true/>
 </dict>
 </plist>
@@ -60,13 +61,19 @@ cat > "$dock_app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleExecutable</key><string>LaunchpadDock</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIconFile</key><string>AppIcon.icns</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleVersion</key><string>2</string>
     <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>LSBackgroundOnly</key><true/>
 </dict>
 </plist>
 PLIST
-codesign --force --sign - "$dock_app"
-
-codesign --force --sign - Launchpad.app >/dev/null 2>&1
+identity="${SIGN_IDENTITY:--}"
+label=com.local.launchpad.trash
+helper=Launchpad.app/Contents/MacOS/LaunchpadTrash
+mkdir -p Launchpad.app/Contents/Library/LaunchDaemons
+cp "Helper/$label.plist" Launchpad.app/Contents/Library/LaunchDaemons/
+swiftc -target "$deployment_target" -O -import-objc-header Helper/Bridge.h Sources/TrashProtocol.swift Helper/main.swift -o "$helper"
+codesign --force --sign "$identity" --options runtime --identifier "$label" "$helper"
+codesign --force --sign "$identity" --options runtime "$dock_app"
+codesign --force --sign "$identity" --options runtime --entitlements Helper/Launcher.entitlements Launchpad.app
 echo "构建完成: $(pwd)/Launchpad.app"

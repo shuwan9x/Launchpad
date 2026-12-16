@@ -43,10 +43,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var statusItem: NSStatusItem?
     private var cancellables = Set<AnyCancellable>()
     /// 避免窗口打开时 Dock / Launch Services 的焦点交接被当成用户切出。
+    private var frontmostAtOpen: pid_t?
     private var ignoreFocusLossUntil: Date = .distantPast
-    private var frontmostPIDWhenShown: pid_t?
-    private var frontmostWindowIDsWhenShown: [UInt32] = []
-    private var focusWindowTimer: DispatchSourceTimer?
     private var duplicateInstance = false
     /// 窗口开关动画的代数：显示/隐藏互相打断时，让旧的收尾回调失效
     private var windowTransition = 0
@@ -88,7 +86,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard !duplicateInstance else { return }
         // 菜单栏图标在窗口创建/显示之前就位：否则状态栏会在窗口淡入的
         // 同一帧重排图标，看起来就是「顶部状态栏闪一下」。
-        setupStatusItem()
+        updateStatusItem(visible: settings.showMenuBarIcon)
         let root = LaunchpadView()
         let hosting = NSHostingController(rootView: root)
 
@@ -218,19 +216,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// 把「液态玻璃强度」映射到官方玻璃视图：影响 tint 浓度与 style（clear ↔ regular）
     @available(macOS 26.0, *)
     private func applyGlassAppearance(_ glass: NSGlassEffectView) {
-        let intensity = min(max(CGFloat(settings.glassIntensity), 0), 1)
-        glass.style = intensity > 0.72 ? .regular : .clear
-        glass.tintColor = NSColor(white: 0.25, alpha: 0.04 + 0.16 * intensity)
+        let style = LauncherGlassStyle(settings.glassIntensity)
+        glass.style = style.regular ? .regular : .clear
+        glass.tintColor = NSColor(white: 0.25, alpha: style.alpha)
+        #if compiler(>=6.4)
         if #available(macOS 27.0, *) {
             glass.effectIsInteractive = false
         }
+        #endif
     }
 
     // MARK: - 菜单栏入口
 
     /// accessory app 不显示 Dock 图标，菜单栏图标是主要的点击打开入口。
     /// 左键切换显示/隐藏；按住 Control 或右键弹出菜单（含退出）。
-    private func setupStatusItem() {
+    private func updateStatusItem(visible: Bool) {
+        guard visible else {
+            if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
+            statusItem = nil
+            return
+        }
+        if let statusItem, statusItem.isVisible { return }
+        if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = NSImage(systemSymbolName: "square.grid.3x3.fill",
                                      accessibilityDescription: "启动台")
@@ -238,7 +245,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         item.button?.target = self
         item.button?.action = #selector(statusItemClicked(_:))
         item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
-        item.isVisible = settings.showMenuBarIcon
+        item.button?.image?.isTemplate = true
+        item.isVisible = true
         statusItem = item
     }
 
@@ -281,7 +289,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: - 窗口开关动画
 
-    private var windowAnimation: Timer?
+    private var windowAnimation: CADisplayLink?
+    private var drawWindowFrame: ((CADisplayLink) -> Void)?
+
+    @objc private func windowFrame(_ link: CADisplayLink) {
+        guard link === windowAnimation else { link.invalidate(); return }
+        drawWindowFrame?(link)
+    }
     private var trackpadTransitionOpening: Bool?
     private var unpaddedWindowFrame: NSRect?
     private var windowAppearance = LauncherMotion.WindowAppearance.opening
@@ -343,6 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                settlement: LauncherMotion.PinchSettlement? = nil) {
         windowAnimation?.invalidate()
         windowAnimation = nil
+        drawWindowFrame = nil
         let start = windowAppearance
         let duration = settlement?.duration(showing: showing)
             ?? LauncherMotion.windowDuration(from: start, showing: showing)
@@ -358,30 +373,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let startTime = CACurrentMediaTime()
         let transition = windowTransition
-        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self, weak win] timer in
-            MainActor.assumeIsolated {
-                guard let self, let win, self.windowTransition == transition else {
-                    timer.invalidate()
-                    return
-                }
-                let fraction = (CACurrentMediaTime() - startTime) / duration
-                let appearance = settlement?.appearance(showing: showing, fraction: fraction, duration: duration)
-                    ?? LauncherMotion.windowAppearance(from: start, showing: showing, fraction: fraction)
-                self.applyWindowPresentation(win, appearance: appearance)
-                if fraction >= 1 {
-                    timer.invalidate()
-                    self.windowAnimation = nil
-                    if showing {
-                        self.restoreWindowBacking(win)
-                        if #available(macOS 26.0, *) { self.refreshGlassAppearance() }
-                    } else {
-                        self.finishHiding(win)
-                    }
+        let screen = win.screen ?? NSScreen.main
+        let link = win.displayLink(target: self, selector: #selector(windowFrame(_:)))
+        if let maximum = screen?.maximumFramesPerSecond, maximum > 0 {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: Float(min(60, maximum)),
+                maximum: Float(maximum), preferred: Float(maximum))
+        }
+        drawWindowFrame = { [weak self, weak win] link in
+            guard let self, let win, self.windowTransition == transition else {
+                link.invalidate()
+                self?.windowAnimation = nil
+                self?.drawWindowFrame = nil
+                return
+            }
+            let fraction = min(1, max(0, (link.targetTimestamp - startTime) / duration))
+            let appearance = settlement?.appearance(showing: showing, fraction: fraction, duration: duration)
+                ?? LauncherMotion.windowAppearance(from: start, showing: showing, fraction: fraction)
+            self.applyWindowPresentation(win, appearance: appearance)
+            if fraction >= 1 {
+                link.invalidate()
+                self.windowAnimation = nil
+                self.drawWindowFrame = nil
+                if showing {
+                    self.restoreWindowBacking(win)
+                    if #available(macOS 26.0, *) { self.refreshGlassAppearance() }
+                } else {
+                    self.finishHiding(win)
                 }
             }
         }
-        windowAnimation = timer
-        RunLoop.main.add(timer, forMode: .common)
+        windowAnimation = link
+        link.add(to: .main, forMode: .common)
     }
 
     /// 窗口上屏后重新声明一次玻璃参数。
@@ -405,10 +427,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowShouldBeVisible = true
         if appearing {
             windowTransition += 1
-            LaunchpadVisibility.shared.isVisible = true
-            captureFocusBaseline()
+            frontmostAtOpen = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            LaunchpadVisibility.shared.show()
             ignoreFocusLossUntil = Date().addingTimeInterval(0.35)
-            startFocusWindowMonitor()
             scrollRouter = ScrollGestureRouter()
             resetScrollInput()
             applyWindowPresentation(win, appearance: LauncherMotion.reduced ? .shown : windowAppearance)
@@ -437,7 +458,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let win = window, windowShouldBeVisible || (!animated && win.isVisible) else { return }
         trackpadTransitionOpening = nil
         windowShouldBeVisible = false
-        stopFocusWindowMonitor()
         scrollRouter = ScrollGestureRouter()
         resetScrollInput()
         NotificationCenter.default.post(name: .pagingInputReset, object: nil)
@@ -447,6 +467,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else {
             windowAnimation?.invalidate()
             windowAnimation = nil
+            drawWindowFrame = nil
             finishHiding(win)
         }
     }
@@ -455,14 +476,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         win.orderOut(nil)
         restoreWindowBacking(win)
         applyWindowPresentation(win, appearance: .opening, allowsExpansion: false)
-        LaunchpadVisibility.shared.isVisible = false
-
-        // 短时间切换时可复用图标；持续隐藏时释放解码后的缓存。
-        let transition = windowTransition
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self, self.windowTransition == transition,
-                  !self.windowShouldBeVisible else { return }
-            IconProvider.shared.releaseCachedIcons()
+        let visibility = LaunchpadVisibility.shared
+        let token = visibility.hide()
+        // 连续开合复用画布。闲置时才拆除网格，等 SwiftUI 提交后归还空闲堆页。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            guard let self, !self.windowShouldBeVisible, visibility.suspend(token) else { return }
+            self.hosting?.view.layoutSubtreeIfNeeded()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                guard visibility.isSuspended(token) else { return }
+                DispatchQueue.global(qos: .utility).async {
+                    _ = malloc_zone_pressure_relief(nil, 0)
+                }
+            }
         }
     }
 
@@ -515,6 +540,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 trackpadTransitionOpening = opening
                 windowAnimation?.invalidate()
                 windowAnimation = nil
+                drawWindowFrame = nil
                 if opening, !LauncherMotion.reduced { activate(interactive: true) }
             }
             guard trackpadTransitionOpening == opening, !LauncherMotion.reduced else { return }
@@ -527,7 +553,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if commit { activate() }
             } else if opening == commit {
                 if opening {
-                    captureFocusBaseline()
                     ignoreFocusLossUntil = Date().addingTimeInterval(0.25)
                 }
                 if !win.isKeyWindow { win.makeKey() }
@@ -621,6 +646,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func bindSettings() {
+        settings.$showMenuBarIcon.removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] visible in self?.updateStatusItem(visible: visible) }
+            .store(in: &cancellables)
+
         NSWorkspace.shared.notificationCenter
             .publisher(for: NSWorkspace.didActivateApplicationNotification)
             .receive(on: DispatchQueue.main)
@@ -631,7 +661,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                       app.processIdentifier != NSRunningApplication.current.processIdentifier,
                       self.windowShouldBeVisible,
                       self.window?.isVisible == true else { return }
-                self.hideForFocusLoss(requireWindowResigned: false)
+                self.checkFocusAfterTransition(activatedPID: app.processIdentifier)
             }
             .store(in: &cancellables)
 
@@ -647,7 +677,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     alert.informativeText = "请选择另一组组合键。"
                     LauncherCommands.runDialog(alert)
                 }
-                self.statusItem?.isVisible = self.settings.showMenuBarIcon
                 let target: NSWindow.Level = self.settings.alwaysOnTop ? .floating : .normal
                 if self.window?.level != target { self.window?.level = target }
                 // 玻璃强度滑杆实时生效（窗口尺寸保持不变）
@@ -687,78 +716,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .store(in: &cancellables)
     }
 
-    private func captureFocusBaseline() {
-        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        frontmostPIDWhenShown = pid == ProcessInfo.processInfo.processIdentifier ? nil : pid
-        frontmostWindowIDsWhenShown = frontmostPIDWhenShown.map(visibleWindowIDs(for:)) ?? []
-    }
-
     private func restoreFocusAfterDialog() {
         guard windowShouldBeVisible, let win = window, win.isVisible else { return }
         let transition = windowTransition
         // 关掉文件面板后，系统可能隔一轮事件才归还 key window 和前台状态。
         ignoreFocusLossUntil = Date().addingTimeInterval(0.35)
-        captureFocusBaseline()
         DispatchQueue.main.async { [weak self, weak win] in
             guard let self, let win, self.windowTransition == transition,
                   self.windowShouldBeVisible, !LauncherCommands.hasModalDialog else { return }
+            self.frontmostAtOpen = NSWorkspace.shared.frontmostApplication?.processIdentifier
             win.makeKey()
-            self.captureFocusBaseline()
         }
-    }
-
-    private func visibleWindowIDs(for pid: pid_t) -> [UInt32] {
-        let options: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        let windows = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] ?? []
-        return windows.compactMap { info in
-            guard (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
-                  (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
-                  let number = info[kCGWindowNumber as String] as? NSNumber else { return nil }
-            return number.uint32Value
-        }
-    }
-
-    private func startFocusWindowMonitor() {
-        stopFocusWindowMonitor()
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + .milliseconds(120), repeating: .milliseconds(120))
-        timer.setEventHandler { [weak self] in
-            guard let self, self.windowShouldBeVisible,
-                  self.trackpadTransitionOpening == nil,
-                  Date() >= self.ignoreFocusLossUntil,
-                  let pid = self.frontmostPIDWhenShown,
-                  let frontmost = NSWorkspace.shared.frontmostApplication else { return }
-            if frontmost.processIdentifier != pid
-                || self.visibleWindowIDs(for: pid) != self.frontmostWindowIDsWhenShown {
-                self.hideForFocusLoss(requireWindowResigned: false)
-            }
-        }
-        focusWindowTimer = timer
-        timer.resume()
-    }
-
-    private func stopFocusWindowMonitor() {
-        focusWindowTimer?.cancel()
-        focusWindowTimer = nil
     }
 
     func windowDidResignKey(_ notification: Notification) {
         guard notification.object as? NSWindow === window else { return }
-        let transition = windowTransition
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.windowTransition == transition else { return }
-            self.hideForFocusLoss()
-        }
+        checkFocusAfterTransition()
     }
 
-    private func hideForFocusLoss(requireWindowResigned: Bool = true) {
-        guard !LauncherCommands.hasModalDialog, windowShouldBeVisible,
-              let win = window,
-              win.isVisible,
-              Date() >= ignoreFocusLossUntil, Date() >= ignoreDockFocusLossUntil else { return }
-        guard !requireWindowResigned || !win.isKeyWindow else { return }
-        // 切到其它窗口时立即释放面板焦点，避免淡出后才交还焦点。
-        hideWindow(animated: false)
+    // 非激活面板不会成为前台应用。仅响应真实的前台切换、失焦或外部点击。
+    private func checkFocusAfterTransition(activatedPID: pid_t? = nil, outsideClick: Bool = false) {
+        guard windowShouldBeVisible, !LauncherCommands.hasModalDialog else { return }
+        let transition = windowTransition
+        let deadline = max(ignoreDockFocusLossUntil, ignoreFocusLossUntil)
+        let delay = max(0.025, deadline.timeIntervalSinceNow + 0.025)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.windowTransition == transition, self.windowShouldBeVisible,
+                  let win = self.window, win.isVisible, !LauncherCommands.hasModalDialog,
+                  self.trackpadTransitionOpening == nil, self.statusItem?.menu == nil else { return }
+            if Date() < max(self.ignoreDockFocusLossUntil, self.ignoreFocusLossUntil) {
+                self.checkFocusAfterTransition(activatedPID: activatedPID, outsideClick: outsideClick)
+                return
+            }
+            let active = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let switched = activatedPID != nil && activatedPID == active && active != self.frontmostAtOpen
+            if switched || !win.isKeyWindow || (outsideClick && self.settings.autoHideOnOutsideClick) {
+                self.hideWindow(animated: false)
+            }
+        }
     }
 
     // MARK: - 标准主菜单（纯代码 app 没有 MainMenu.nib）
@@ -881,17 +876,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     /// 当前是否有文本输入框处于编辑态（SwiftUI TextField 的 field editor 是 NSTextView）
-    private func isTextEditing() -> Bool {
-        guard let fr = NSApp.keyWindow?.firstResponder else { return false }
-        return fr is NSTextView || fr is NSTextField
+    // 空搜索框可能自动获得焦点，方向键可以翻页；有文字或输入法组词时保留编辑行为。
+    static func pageDirection(_ event: NSEvent, previous: LauncherShortcut?, next: LauncherShortcut?,
+                              editorText: String?, marked: Bool) -> Int? {
+        guard !marked else { return nil }
+        if let text = editorText {
+            guard text.isEmpty, [116, 121, 123, 124, 125, 126].contains(event.keyCode) else { return nil }
+        }
+        let bare = event.modifierFlags.intersection([.option, .command, .control, .shift]).isEmpty
+        if previous?.matches(event) ?? (bare && [123, 116].contains(event.keyCode)) { return -1 }
+        if next?.matches(event) ?? (bare && [124, 121].contains(event.keyCode)) { return 1 }
+        return nil
     }
 
-    // MARK: - 键盘：输入框编辑态放行所有标准编辑快捷键；非编辑态才翻页
     private func setupKeyMonitor() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, NSApp.modalWindow == nil, !self.settings.isRecordingShortcut else { return event }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            let editing = self.isTextEditing()
             let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
             // ⌘F / ⌘L：随时聚焦搜索框（常见「查找」快捷键）
@@ -909,21 +910,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 return nil
             }
 
-            // 方向键：编辑态交回文本框（←→ 移动光标、⌥←→ 按词、⌘←→ 到行首行尾），
-            // 不翻页；⌘A/C/V/X/Z、⌘⇧Z、Delete、Tab 等标准编辑键一律放行。
-            if !editing {
-                let bare = flags.intersection([.option, .command, .control, .shift]).isEmpty
-                let previous = self.settings.previousShortcut.map { $0.matches(event) }
-                    ?? (bare && [123, 116].contains(event.keyCode))
-                let next = self.settings.nextShortcut.map { $0.matches(event) }
-                    ?? (bare && [124, 121].contains(event.keyCode))
-                if previous || next {
-                    NotificationCenter.default.post(name: .pageStep, object: previous ? -1 : 1)
-                    return nil
-                }
+            guard self.windowShouldBeVisible, let window = self.window,
+                  (event.window ?? NSApp.keyWindow) === window else { return event }
+            let responder = window.firstResponder
+            let field = responder as? NSTextField
+            let editor = (responder as? NSTextView) ?? (field?.currentEditor() as? NSTextView)
+            if let step = Self.pageDirection(event, previous: self.settings.previousShortcut,
+                                             next: self.settings.nextShortcut,
+                                             editorText: editor?.string ?? field?.stringValue,
+                                             marked: editor?.hasMarkedText() ?? false) {
+                NotificationCenter.default.post(name: .pageStep, object: step)
+                return nil
             }
-            // 编辑态：所有其它按键都交给 field editor（系统原生快捷键菜单）
-            if editing { return event }
             return event
         }
     }
@@ -1125,21 +1123,15 @@ struct ScrollGestureRouter {
             // Dock 的鼠标按下可能先于后台入口送来的开关请求。
             if self.isDockClick(event, at: p) {
                 self.ignoreDockFocusLossUntil = Date().addingTimeInterval(0.35)
+                self.checkFocusAfterTransition(outsideClick: true)
                 return
             }
             guard self.settings.autoHideOnOutsideClick else { return }
             // 菜单栏 / 状态栏操作（打开菜单、恢复窗口）不触发隐藏
             if let screen = NSScreen.screens.first(where: { $0.frame.contains(p) }),
                p.y >= screen.frame.maxY - 30 { return }
-            // 保险：落在窗口（含圆角外扩）内也不隐藏
-            if win.frame.insetBy(dx: -14, dy: -14).contains(p) { return }
-
-            let transition = self.windowTransition
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.windowTransition == transition, !LauncherCommands.hasModalDialog,
-                      Date() >= self.ignoreFocusLossUntil else { return }
-                self.hideWindow(animated: false)
-            }
+            // 全局监听只收到其他进程的点击，即使该窗口覆盖在启动台上方。
+            self.checkFocusAfterTransition(outsideClick: true)
         }
     }
 

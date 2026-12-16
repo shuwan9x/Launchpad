@@ -14,6 +14,141 @@ struct PagingInputTests {
             }
         }
 
+        check(TrashService.validName("Developer.app") && TrashService.validName("临时 测试.app"),
+              "helper accepts a single app name")
+        check(["../Developer.app", "/Applications/A.app", "sub/App.app", ".hidden.app", "Launchpad.app",
+               "bad\u{0}.app", "A.dmg"].allSatisfy { !TrashService.validName($0) },
+              "helper rejects traversal, self, invalid names and non-apps")
+        check(TrashService.requirement(TrashService.label) == nil, "unsigned test host cannot enable helper")
+        check(PermissionStatus(preflight: 0) == .allowed && PermissionStatus(preflight: 1) == .denied, "permission badges differentiate allowed and denied")
+        check([nil, 2, -1, 99].allSatisfy { PermissionStatus(preflight: $0) == .unknown }, "unknown permission states never show a green badge")
+        check(LauncherPermission.denied(NSError(domain: NSPOSIXErrorDomain, code: 13)), "permission denied routes to settings")
+        check(LauncherPermission.denied(NSError(domain: NSCocoaErrorDomain, code: 1,
+            userInfo: [NSUnderlyingErrorKey: NSError(domain: NSOSStatusErrorDomain, code: -5000)])), "wrapped access failure routes to settings")
+        check(!LauncherPermission.denied(CocoaError(.userCancelled)) && !LauncherPermission.denied(CocoaError(.fileNoSuchFile)), "no permission prompt for cancellation or missing items")
+        check(FolderLayout.columns == 5 && FolderLayout.rows == 3 &&
+              [0, 1, 15, 16, 30, 31].map(FolderLayout.pages) == [1, 1, 1, 2, 2, 3],
+              "folders paginate in sets of fifteen")
+        check((0..<3).flatMap { FolderLayout.range(page: $0, count: 31) } == Array(0..<31),
+              "folder pages preserve member order with no duplicates")
+        check(FolderLayout.slot(page: 0, row: 3, column: 4) == 14 &&
+              FolderLayout.slot(page: 1, row: 0, column: 0) == 15,
+              "folder drop targets stay on the current page")
+        for size: CGFloat in [32, 64, 80, 108] {
+            let preview = FolderPreviewGeometry(size: size)
+            let first = preview.offset(0), last = preview.offset(8)
+            check(abs(first.width + last.width + preview.cell - preview.side) < 0.001 &&
+                  first.height == first.width && last.height == last.width &&
+                  preview.offset(3).width == first.width && preview.offset(1).height == first.height,
+                  "folder preview remains centered at size \(size)")
+        }
+        let metrics = GridMetrics.standard
+        check(metrics.iconHeight(120, categories: true, paged: true) ==
+              metrics.iconHeight(135, categories: false, paged: true),
+              "category bar visibility does not resize icons")
+        check(GridDrop.gap(current: 0, slot: 1, dx: -25, width: 100, columns: 5, last: 9) == 0 &&
+              GridDrop.gap(current: 0, slot: 1, dx: 31, width: 100, columns: 5, last: 9) == 1 &&
+              GridDrop.gap(current: 2, slot: 1, dx: 12, width: 100, columns: 5, last: 9) == 2,
+              "dragging through the gap leaves neighbors stable until crossing")
+        check(!GridDrop.overCenter(dx: 30, dy: 0, icon: 80, held: false) &&
+              GridDrop.overCenter(dx: 30, dy: 0, icon: 80, held: true),
+              "armed folder preview tolerates small motion")
+        check(!LauncherGlassStyle(0).regular && LauncherGlassStyle(1).regular &&
+              LauncherGlassStyle(0).alpha < LauncherGlassStyle(1).alpha,
+              "folder glass follows window material and tint")
+        let motions = (0..<28).map { EditMotion("app:\($0)") }
+        check(Set(motions.map(\.direction)).count == 2 && Set(motions.map(\.delay)).count > 8
+              && motions.allSatisfy { (0.11...0.14).contains($0.duration) },
+              "editing icons vary direction and phase without changing speed on redraw")
+        check(motions.allSatisfy { (3.8...4.0).contains(0.5 / $0.duration) &&
+              $0.duration < EditMotion.horizontal && EditMotion.horizontal < EditMotion.vertical },
+              "edit rotation follows the recording with slower independent translations")
+        let folderMotion = EditMotion("folder:Tools")
+        check([0.1, 0.7, 1.8].allSatisfy {
+            folderMotion.transform(time: $0, size: 80, pivot: 16.5, moving: false).isIdentity
+        }, "finishing edit mode removes every transform immediately")
+        check(folderMotion.duration == motions[0].duration &&
+              !folderMotion.transform(time: 0.3, size: 80, pivot: 16.5, moving: true).isIdentity,
+              "folders and applications share the same motion period")
+        let lifecycle = LaunchpadVisibility()
+        let firstHide = lifecycle.hide()
+        check(lifecycle.retainsCanvas, "quick reopen keeps the paging canvas warm")
+        lifecycle.show()
+        check(!lifecycle.suspend(firstHide) && lifecycle.retainsCanvas, "late idle timer cannot suspend a visible grid")
+        let secondHide = lifecycle.hide()
+        check(!lifecycle.suspend(firstHide) && lifecycle.suspend(secondHide)
+            && !lifecycle.retainsCanvas, "only the current hide releases the grid")
+        lifecycle.show()
+        check(lifecycle.retainsCanvas && !lifecycle.isSuspended(secondHide), "wake cancels pending heap relief")
+
+        let terms = FuzzySearch.terms(for: " WX  社交 ")
+        check(FuzzySearch.relevance(terms: terms, name: "微信", category: "社交") != nil
+            && FuzzySearch.relevance(terms: terms, name: "微信", category: "工具") == nil
+            && FuzzySearch.relevance(terms: [], name: "微信") == nil,
+            "prepared search terms respect initials, whitespace and all keywords")
+        do {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let fixture = root.appendingPathComponent("Sample.app")
+            try Data([1]).write(to: fixture)
+            let disk = IconDiskCache(root: root, limit: 128)
+            let file = disk.file(path: fixture.path, pixels: 4)!
+            let bitmap = IconProvider.bitmap(4)!
+            for i in 0..<16 {
+                let ptr = bitmap.bitmapData!.advanced(by: i * 4)
+                ptr[0] = UInt8(i * 8)
+                ptr[1] = 37
+                ptr[2] = 60
+                ptr[3] = 128
+            }
+            disk.save(bitmap, to: file)
+            let mapped = IconDiskCache(root: root).mappedImage(file, pixels: 4)
+            func rendered(_ image: NSImage) -> Data {
+                let rep = IconProvider.bitmap(4)!
+                NSGraphicsContext.saveGraphicsState()
+                defer { NSGraphicsContext.restoreGraphicsState() }
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                image.draw(in: NSRect(x: 0, y: 0, width: 4, height: 4), from: .zero, operation: .copy, fraction: 1)
+                return Data(bytes: rep.bitmapData!, count: 64)
+            }
+            let original = NSImage(size: NSSize(width: 4, height: 4))
+            original.addRepresentation(bitmap)
+            check(mapped.map(rendered) == rendered(original), "mapped icons retain rendered orientation, colors and alpha")
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 10)], ofItemAtPath: fixture.path)
+            check(file != disk.file(path: fixture.path, pixels: 4), "updated apps get a new cache key")
+            for i in 5...8 { disk.save(bitmap, to: disk.file(path: fixture.path, pixels: i)) }
+            let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                .filter { $0.pathExtension == "rgba" }
+            check((1...2).contains(files.count), "cache evicts old bitmaps within budget")
+            try Data([1]).write(to: files[0])
+            check(disk.mappedImage(files[0], pixels: 4) == nil, "truncated bitmap falls back to decoding")
+        } catch { check(false, "icon fixture: \(error)") }
+
+        func arrow(_ code: UInt16, _ flags: NSEvent.ModifierFlags) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: 0, windowNumber: 0, context: nil, characters: "x",
+                charactersIgnoringModifiers: "x", isARepeat: false, keyCode: code)!
+        }
+        let leftKey = arrow(123, [.command, .numericPad, .function])
+        let rightKey = arrow(124, [.command, .numericPad, .function])
+        let previousKey = LauncherShortcut(event: leftKey, global: false)
+        let nextKey = LauncherShortcut(event: rightKey, global: false)
+        func direction(_ event: NSEvent, _ text: String?, marked: Bool = false) -> Int? {
+            AppDelegate.pageDirection(event, previous: previousKey, next: nextKey,
+                                      editorText: text, marked: marked)
+        }
+        check(previousKey?.title == "⌘←" && nextKey?.title == "⌘→"
+            && direction(leftKey, "") == -1 && direction(rightKey, "") == 1,
+            "recorded command arrows page with an empty focused field")
+        check(direction(leftKey, "abc") == nil && direction(rightKey, "", marked: true) == nil,
+            "editing and input method composition retain command arrows")
+        check(direction(rightKey, nil) == 1 && direction(arrow(124, []), nil) == nil
+            && direction(arrow(124, [.option]), "") == nil,
+            "custom page bindings require the exact modifiers")
+        check(AppDelegate.pageDirection(arrow(124, []), previous: nil, next: nil,
+            editorText: "", marked: false) == 1, "default arrows work with empty search")
+
         let dockDisplay = NSRect(x: -1200, y: -120, width: 1200, height: 800)
         let bottomVisible = NSRect(x: -1200, y: -45, width: 1200, height: 690)
         let sideVisible = NSRect(x: -1140, y: -120, width: 1140, height: 765)
@@ -407,6 +542,39 @@ struct PagingInputTests {
                 check(AppUninstaller.applicationURL(for: app) == original.resolvingSymlinksInPath(),
                       "uninstall accepts an installed app bundle")
 
+                check(AppRemoval(app, folder: "Tools").canDelete && AppRemoval(app, folder: "Tools").folder == "Tools",
+                      "removal panel keeps the source folder for an eligible app")
+                check(!AppRemoval(app).viaFinder, "ordinary mock apps do not request Finder control")
+                let mockTrash = root.appendingPathComponent("MockTrash.app")
+                let receipt = [original: mockTrash]
+                let request = FinderTrash(original, applications: original.deletingLastPathComponent())
+                check(FinderTrash(original) == nil, "Finder fallback excludes arbitrary paths")
+                var scriptError: NSDictionary?
+                check(NSAppleScript(source: FinderTrash.script)?.compileAndReturnError(&scriptError) == true, "Finder handler compiles")
+                let echo = NSAppleScript(source: "on moveapp(targetFile)\nreturn POSIX path of (targetFile as alias)\nend moveapp")
+                let path = echo?.executeAppleEvent(FinderTrash.event(original), error: &scriptError).stringValue
+                check(path.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath().path == original.resolvingSymlinksInPath().path } == true, "typed Apple event passes the exact mock URL")
+                check(!AppUninstaller.didRecycle(original, moved: receipt, error: nil),
+                      "data retained if the original app still exists")
+                try fm.moveItem(at: original, to: mockTrash)
+                check(request?.verified(mockTrash, trash: root) == true, "Finder receipt requires matching resource identity")
+                check(request?.verified(mockTrash, trash: original) == false, "unrelated destination cannot trigger cleanup")
+                check(!AppUninstaller.didRecycle(original, moved: receipt, error: CocoaError(.fileWriteNoPermission)),
+                      "data retained on permission denial")
+                check(!AppUninstaller.didRecycle(original, moved: [:], error: nil),
+                      "data retained without an app-specific trash receipt")
+                check(AppUninstaller.didRecycle(original, moved: receipt, error: nil),
+                      "successful mock recycle allows cleanup")
+                try fm.moveItem(at: mockTrash, to: original)
+                let library = root.appendingPathComponent("MockLibrary")
+                for path in ["Caches/test.menu", "Caches/test.menu.other", "WebKit/test.menu", "Group Containers/test.menu", "Logs"] {
+                    try fm.createDirectory(at: library.appendingPathComponent(path), withIntermediateDirectories: true)
+                }
+                try fm.createSymbolicLink(at: library.appendingPathComponent("Logs/test.menu"), withDestinationURL: original)
+                let matches = AppUninstaller.supportItems(for: app, library: library)
+                check(Set(matches.map { $0.deletingLastPathComponent().lastPathComponent }) == ["Caches", "WebKit"] && matches.count == 2,
+                      "cleanup only includes matching private data and skips shared containers, siblings and symlinks")
+                check(!AppRemoval(app).confirming, "first removal action requires separate confirmation")
                 var alias = app
                 let aliasURL = root.appendingPathComponent("Alias.app")
                 try fm.createSymbolicLink(at: aliasURL, withDestinationURL: original)
@@ -414,11 +582,24 @@ struct PagingInputTests {
                 check(AppUninstaller.applicationURL(for: alias) == nil,
                       "uninstall excludes symbolic links")
 
+                check(!AppRemoval(alias).canDelete, "protected targets have no delete action")
                 var wrongBundle = app
                 wrongBundle.bundleID = "test.different"
                 check(AppUninstaller.applicationURL(for: wrongBundle) == nil,
                       "uninstall excludes paths now occupied by a different app")
 
+                let samples = (0..<5).map { i in
+                    AppItem(id: "sample-\(i)", name: "Sample \(i)", bundleID: nil,
+                            path: nil, isFolder: false, folderItems: nil, category: nil)
+                }
+                let staging = LaunchpadStore(layoutFile: root.appendingPathComponent("merge.json"),
+                                             apps: samples, autoRefresh: false)
+                staging.setFreeLayout(false)
+                let ids = staging.items.map(\.id)
+                check(ids.count == 5 && staging.merge(dragID: ids[0], onto: ids[3], destination: 2)
+                      && staging.items[2].isFolder &&
+                      staging.items.filter { !$0.isFolder }.map(\.id) == [ids[1], ids[2], ids[4]],
+                      "merge lands on the preview grid cell without shuffling neighbors")
                 let layout = root.appendingPathComponent("layout.json")
                 let store = LaunchpadStore(layoutFile: layout, apps: [app], autoRefresh: false)
                 store.setFreeLayout(true)

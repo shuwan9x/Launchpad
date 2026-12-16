@@ -4,7 +4,31 @@ import Combine
 
 final class LaunchpadVisibility: ObservableObject {
     static let shared = LaunchpadVisibility()
-    @Published var isVisible = true
+    private enum Phase: Equatable { case visible, warm(Int), idle(Int) }
+    @Published private var phase = Phase.visible
+    private var generation = 0
+    var retainsCanvas: Bool {
+        if case .idle = phase { return false }
+        return true
+    }
+
+    func show() {
+        if phase != .visible { phase = .visible }
+    }
+
+    func hide() -> Int {
+        generation += 1
+        phase = .warm(generation)
+        return generation
+    }
+
+    func suspend(_ token: Int) -> Bool {
+        guard phase == .warm(token) else { return false }
+        phase = .idle(token)
+        return true
+    }
+
+    func isSuspended(_ token: Int) -> Bool { phase == .idle(token) }
 }
 
 /// 主启动台视图：老 Launchpad 式分页，拖动时两页并排且完全跟手
@@ -12,10 +36,12 @@ struct LaunchpadView: View {
     @StateObject private var store = LaunchpadStore()
     @ObservedObject private var settings = SettingsStore.shared
 
-    @State private var showSettings = false
+    @State private var showSettings = !UserDefaults.standard.bool(forKey: SettingsView.guideKey)
     @State private var wallpaperURL: URL?
     @State private var imageUsesDarkLabels = false
     @State private var lastHiddenAt: Date?
+    @State private var folderDraft: String?
+    @State private var folderPulledOut = false
     @State private var openedFolder: (name: String, items: [AppItem])? = nil
     @FocusState private var searchFocused: Bool
 
@@ -63,12 +89,13 @@ struct LaunchpadView: View {
     private var jelly: CGFloat { CGFloat(settings.jellyStrength) }
     /// 设置面板 / 文件夹弹窗在前台时，主网格不响应任何翻页输入
     /// （鼠标拖动、触控板、滚轮、方向键都锁住）
-    private var pagingLocked: Bool { showSettings || openedFolder != nil }
+    private var pagingLocked: Bool { showSettings || openedFolder != nil || store.removal != nil }
 
     private var launcherMenuActions: [LauncherMenuAction] {
         var actions = [
             LauncherMenuAction(title: "打开设置") { showSettings = true },
             LauncherMenuAction(title: store.isEditingIcons ? "完成编辑" : "编辑图标") {
+                if !store.isEditingIcons { store.searchText = ""; store.selectedCategory = nil }
                 store.isEditingIcons.toggle()
             },
             LauncherMenuAction(title: "隐藏启动台") {
@@ -88,6 +115,7 @@ struct LaunchpadView: View {
     private var launcherMenuSurface: some View {
         Color.clear
             .contentShape(Rectangle())
+            .onTapGesture { if store.isEditingIcons { store.isEditingIcons = false } }
             .contextMenu {
                 ForEach(launcherMenuActions) { action in
                     Button(settings.interfaceLanguage.text(action.title), action: action.run)
@@ -120,7 +148,8 @@ struct LaunchpadView: View {
 
                 if settings.showCategories {
                     CategoryPills(store: store)
-                        .padding(.top, 14)
+                        .frame(height: GridMetrics.categoryHeight)
+                        .padding(.top, GridMetrics.categoryGap)
                 }
 
                 GeometryReader { geo in
@@ -155,10 +184,14 @@ struct LaunchpadView: View {
                 }
             }
 
+            .blur(radius: openedFolder != nil && !folderPulledOut ? 9 : 0)
+            .allowsHitTesting(openedFolder == nil)
+
             if let f = openedFolder {
                 FolderPanel(
                     name: f.name, items: f.items, store: store,
-                    iconSize: mainGridIconSize,
+                    iconSize: min(96, mainGridIconSize),
+                    pulledOut: $folderPulledOut, nameDraft: $folderDraft,
                     onClose: {
                         externalDropIndex = nil
                         withAnimation(LauncherMotion.panelOut) {
@@ -208,7 +241,27 @@ struct LaunchpadView: View {
                 .zIndex(100)
             }
         }
-        .environment(\.launchpadIconsVisible, visibility.isVisible)
+        .disabled(store.removal != nil)
+        .overlay {
+            if let request = store.removal {
+                AppRemovalPanel(request: request, hide: {
+                    store.removal = nil
+                    store.hideApp(request.app, in: request.folder)
+                    openedFolder = nil
+                }, uninstall: {
+                    guard request.canDelete else { return }
+                    if request.confirming {
+                        store.removal = nil
+                        store.confirmUninstall(request.app, viaFinder: request.viaFinder) { openedFolder = nil }
+                    } else {
+                        store.removal?.confirming = true
+                    }
+                }, cancel: { store.removal = nil })
+                .transition(.opacity)
+            }
+        }
+        .animation(LauncherMotion.panelIn, value: store.removal != nil)
+        .environment(\.launchpadIconsVisible, visibility.retainsCanvas)
         .environment(\.darkAppLabels, darkAppLabels)
         .environment(\.locale, settings.interfaceLanguage.locale)
         .coordinateSpace(name: "launchpadRoot")
@@ -216,10 +269,16 @@ struct LaunchpadView: View {
         .modifier(GlassWindowFrame(intensity: CGFloat(settings.glassIntensity)))
     }
 
-    var body: some View {
-        // 保留根视图树骨架，隐藏时通过 launchpadIconsVisible 与 IconProvider 释放解码位图，
-        // 避免每次呼出窗口都拆装整棵 SwiftUI 与 NSViewRepresentable 视图树。
-        windowContent
+    private var interactiveContent: some View {
+        // 根状态和通知订阅常驻。仅回收可无损重建的分页内容，避免丢失滚动位置或编辑状态。
+        ZStack {
+            if visibility.retainsCanvas || !settings.multiPage || openedFolder != nil
+                || showSettings || iconDragging || !store.searchText.isEmpty {
+                windowContent
+            } else {
+                Color.clear.frame(minWidth: 700, minHeight: 500)
+            }
+        }
         .onAppear {
             if CommandLine.arguments.contains("--open-settings") {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
@@ -230,7 +289,7 @@ struct LaunchpadView: View {
             }
             if CommandLine.arguments.contains("--open-folder") {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-                    // 调试入口：打开成员最多的真实文件夹，方便验证多页 / 3×3 布局
+                    // 调试入口：打开成员最多的真实文件夹，方便验证多页 / 5×3 布局
                     let folders: [(String, [AppItem])] = store.items.compactMap { gi in
                         if case .folder(let n, let apps) = gi { return (n, apps) }
                         return nil
@@ -244,6 +303,8 @@ struct LaunchpadView: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: .openSettingsPage)) { _ in
+            guard store.removal == nil else { return }
+            store.isEditingIcons = false
             withAnimation(LauncherMotion.panelIn) { showSettings = true }
         }
         .onReceive(NotificationCenter.default.publisher(for: .launchpadDidActivate),
@@ -253,13 +314,19 @@ struct LaunchpadView: View {
             refreshAppsIfIdle()
         }
         .onReceive(NotificationCenter.default.publisher(for: .focusSearch)) { _ in
+            guard store.removal == nil else { return }
+            store.isEditingIcons = false
             // ⌘F / ⌘L 聚焦搜索框并选中已有内容，方便直接改关键词
             showSettings = false
             openedFolder = nil
             DispatchQueue.main.async { searchFocused = true }
         }
         .onReceive(NotificationCenter.default.publisher(for: .escapePressed)) { _ in
-            if showSettings {
+            if store.removal != nil {
+                store.removal = nil
+            } else if folderDraft != nil {
+                folderDraft = nil
+            } else if showSettings {
                 withAnimation(LauncherMotion.panelOut) { showSettings = false }
             } else if store.isEditingIcons {
                 store.isEditingIcons = false
@@ -288,12 +355,22 @@ struct LaunchpadView: View {
             guard pagingPhase == .scrollPreview else { return }
             settlePaging(cancelled: note.userInfo?["cancelled"] as? Bool ?? false, fromScroll: true)
         }
+    }
+
+    var body: some View {
+        interactiveContent
+        .onChange(of: settings.showCategories) { _, shown in
+            if !shown { store.selectedCategory = nil }
+        }
         .onChange(of: settings.multiPage) { _, _ in
             resetPagingInput()
             store.page = 0
             store.clampPage()
         }
         .onChange(of: settings.grid, gridDidChange)
+        .onChange(of: openedFolder == nil) { _, closed in
+            if closed { folderDraft = nil }
+        }
         .onChange(of: pagingLocked) { _, locked in
             if locked { resetPagingInput() }
         }
@@ -307,6 +384,8 @@ struct LaunchpadView: View {
         }
         .onChange(of: store.pageCount) { _, _ in resetPagingInput() }
         .onReceive(NotificationCenter.default.publisher(for: .pagingInputReset)) { _ in
+            store.removal = nil
+            folderDraft = nil
             lastHiddenAt = Date()
             showSettings = false
             store.isEditingIcons = false
@@ -348,20 +427,20 @@ struct LaunchpadView: View {
     // MARK: - 顶部
     private var topBar: some View {
         ZStack {
-            searchField
+            searchField.opacity(store.isEditingIcons ? 0 : 1).allowsHitTesting(!store.isEditingIcons).accessibilityHidden(store.isEditingIcons)
             HStack {
                 Spacer()
                 Button {
-                    withAnimation(LauncherMotion.panelIn) {
-                        showSettings = true
-                    }
+                    if store.isEditingIcons { store.isEditingIcons = false }
+                    else { withAnimation(LauncherMotion.panelIn) { showSettings = true } }
                 } label: {
-                    Image(systemName: "gearshape.fill")
+                    Image(systemName: store.isEditingIcons ? "checkmark" : "gearshape.fill")
                         .font(.system(size: 15))
                         .foregroundColor(.white.opacity(0.75))
-                        .frame(width: 32, height: 32)
+                        .frame(width: store.isEditingIcons ? 62 : 32, height: 32)
                         .glassSurface(intensity: CGFloat(settings.glassIntensity),
-                                      cornerRadius: 10)
+                                      cornerRadius: store.isEditingIcons ? 16 : 10)
+                        .accessibilityLabel(store.isEditingIcons ? "完成编辑" : "设置")
                 }
                 .buttonStyle(.plain)
             }
@@ -379,6 +458,13 @@ struct LaunchpadView: View {
                 .font(.system(size: 14))
                 .foregroundColor(.white)
                 .focused($searchFocused)
+            if !store.searchText.isEmpty {
+                CircleXButton {
+                    store.searchText = ""
+                    searchFocused = true
+                }
+                .accessibilityLabel("清空搜索")
+            }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
@@ -404,7 +490,7 @@ struct LaunchpadView: View {
         let iconSize = CGFloat(settings.iconSize)
         let cw = settings.grid.cellWidth(w)
         let ch = settings.grid.cellHeight(h)
-        let icon = GridMetrics.displayIcon(iconSize: iconSize, cellWidth: cw, cellHeight: ch)
+        let icon = GridMetrics.displayIcon(iconSize: iconSize, cellWidth: cw, cellHeight: settings.grid.iconHeight(ch, categories: settings.showCategories, paged: settings.multiPage))
         let gw = CGFloat(settings.grid.columns) * cw
         let gh = CGFloat(settings.grid.rows) * ch
         return Metrics(
@@ -495,6 +581,8 @@ struct LaunchpadView: View {
             page: store.page,
             onOpenFolder: { name, items in
                 searchFocused = false
+                folderDraft = nil
+                folderPulledOut = false
                 withAnimation(LauncherMotion.panelIn) {
                     openedFolder = (name, items)
                 }
@@ -516,7 +604,7 @@ struct LaunchpadView: View {
         let next = p + 1 < store.pageCount ? snapshotPage(destination > p ? destination : p + 1) : nil
         if let existing = pagingSnapshot,
            existing.page == p, existing.grid == settings.grid,
-           existing.darkLabels == darkAppLabels,
+           existing.darkLabels == darkAppLabels, existing.editing == store.isEditingIcons,
            existing.prev == previous,
            existing.current == current,
            existing.next == next,
@@ -530,7 +618,7 @@ struct LaunchpadView: View {
             revision: pagingRevision,
             page: p,
             grid: settings.grid,
-            darkLabels: darkAppLabels,
+            darkLabels: darkAppLabels, editing: store.isEditingIcons,
             prev: previous,
             current: current,
             next: next,
@@ -570,12 +658,12 @@ struct LaunchpadView: View {
     }
 
     private func pagingArea(width w: CGFloat, height h: CGFloat) -> some View {
-        let canShowCanvas = visibility.isVisible && settings.multiPage
+        let canShowCanvas = visibility.retainsCanvas && settings.multiPage
             && store.pageCount > 1 && pagingSnapshot != nil
         // 保持 PagingCanvas 在静止与翻页态连续绘制，避免翻页起步时发生 opacity(0→1) 与视图切换导致动画丢帧/僵硬；
         // 仅在图标拖拽或文件夹拖出时交由 DraggableGrid 绘制。
-        let showCanvas = canShowCanvas && (pagingPhase.isActive
-            || (!iconDragging && !showsDragPresentation && externalDropIndex == nil && !crossAnimating))
+        let dragOwnsGrid = iconDragging || showsDragPresentation || externalDropIndex != nil || crossAnimating
+        let showCanvas = canShowCanvas && !dragOwnsGrid && (pagingPhase.isActive || !store.isEditingIcons)
         return ZStack(alignment: .topLeading) {
             launcherMenuSurface
                 .allowsHitTesting(!pagingPhase.isActive)
@@ -583,11 +671,12 @@ struct LaunchpadView: View {
                 PagingCanvas(snap: snap, motion: motion)
                     .frame(width: w, height: h)
                     .opacity(showCanvas ? 1 : 0)
+                    .animation(nil, value: showCanvas)
                     .allowsHitTesting(false)
                     .accessibilityHidden(true)
             }
 
-            currentPageView(drawsIcons: !showCanvas)
+            currentPageView(drawsIcons: visibility.retainsCanvas && !showCanvas)
                 .offset(x: crossSlide)
                 .allowsHitTesting(!pagingPhase.isActive)
         }
@@ -595,6 +684,8 @@ struct LaunchpadView: View {
         .contentShape(Rectangle())
         .simultaneousGesture(pagingGesture(width: w, height: h))
         .onChange(of: settings.backgroundMode) { _, _ in refreshWallpaper() }
+        .onChange(of: iconDragging) { _, active in if active { resetPagingInput() } }
+        .onChange(of: store.isEditingIcons) { _, _ in refreshSnapshot() }
         .onChange(of: darkAppLabels) { _, _ in refreshSnapshot() }
         .onChange(of: settings.iconSize) { _, _ in
             resetPagingInput()

@@ -185,25 +185,33 @@ enum AppLauncher {
     /// 启动应用
     static func launch(_ item: AppItem) {
         NotificationCenter.default.post(name: .hideLaunchpad, object: nil)
-        if let path = item.path {
-            NSWorkspace.shared.open(URL(fileURLWithPath: path))
-        } else if let bid = item.bundleID,
-                  let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bid) {
-            // 只有 bundleID、没有 path 的项：先解析出真实 .app 再打开。
-            // 旧代码写死 /dev/null，这类项根本启动不了。
-            NSWorkspace.shared.open(url)
+        let workspace = NSWorkspace.shared
+        let target = item.path.map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? item.bundleID.flatMap { workspace.urlForApplication(withBundleIdentifier: $0) }
+        guard let target, target.pathExtension.lowercased() == "app" else { return }
+        workspace.openApplication(at: target, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            if let error { DispatchQueue.main.async { NSApp.presentError(error) } }
         }
     }
 }
 
 enum AppUninstaller {
-    static func supportItems(for item: AppItem) -> [URL] {
+    static func didRecycle(_ source: URL, moved: [URL: URL], error: Error?) -> Bool {
+        guard error == nil, !FileManager.default.fileExists(atPath: source.path) else { return false }
+        return moved.contains { original, destination in
+            original.standardizedFileURL.path == source.standardizedFileURL.path
+                && destination.isFileURL && destination.standardizedFileURL.path != source.standardizedFileURL.path
+        }
+    }
+
+    static func supportItems(for item: AppItem, library: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library", isDirectory: true)) -> [URL] {
         guard let identifier = item.bundleID,
+              identifier.contains("."), !identifier.hasSuffix("."), !identifier.contains(".."),
+              !identifier.lowercased().hasPrefix("com.apple."),
+              identifier != Bundle.main.bundleIdentifier,
               identifier.range(of: #"^[A-Za-z0-9][A-Za-z0-9.-]{1,255}$"#, options: .regularExpression) != nil else {
             return []
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let library = home.appendingPathComponent("Library", isDirectory: true)
         let idPaths = [
             "Application Support/" + identifier,
             "Caches/" + identifier,
@@ -211,13 +219,19 @@ enum AppUninstaller {
             "Saved Application State/" + identifier + ".savedState",
             "Containers/" + identifier,
             "HTTPStorages/" + identifier,
+            "HTTPStorages/" + identifier + ".binarycookies",
+            "Cookies/" + identifier + ".binarycookies",
+            "WebKit/" + identifier,
+            "Logs/" + identifier,
+            "Application Scripts/" + identifier,
+            "Caches/CloudKit/" + identifier,
         ]
         let root = library.resolvingSymlinksInPath().path + "/"
         return idPaths.compactMap { path in
             let url = library.appendingPathComponent(path)
             guard FileManager.default.fileExists(atPath: url.path),
                   (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
-                  url.resolvingSymlinksInPath().path.hasPrefix(root) else { return nil }
+                  url.resolvingSymlinksInPath().path == root + path else { return nil }
             return url
         }
     }

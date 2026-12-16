@@ -6,7 +6,7 @@ import Combine
 /// 不用 SF Symbol 的 `xmark.circle.fill`：它的叉是挖空的，压在浅色内容上
 /// 会连叉一起糊掉。自绘叉在任何底色上都清晰。
 struct CircleXButton: View {
-    var size: CGFloat = 17
+    var size: CGFloat = 19
     var action: () -> Void
 
     var body: some View {
@@ -26,6 +26,31 @@ struct CircleXButton: View {
         .buttonStyle(.plain)
     }
 }
+
+@MainActor
+func folderNameInput(_ name: String, in alert: NSAlert) -> NSTextField {
+    let container = NSView(frame: NSRect(x: 0, y: 0, width: 242, height: 28))
+    container.wantsLayer = true
+    container.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+    container.layer?.cornerRadius = 7
+    let field = NSTextField(frame: NSRect(x: 7, y: 4, width: 205, height: 20))
+    field.isBordered = false
+    field.drawsBackground = false
+    field.stringValue = name
+    let clear = NSHostingView(rootView: CircleXButton { [weak field] in
+        guard let field else { return }
+        field.stringValue = ""
+        field.currentEditor()?.string = ""
+        field.window?.makeFirstResponder(field)
+    }.accessibilityLabel("清空名称"))
+    clear.frame = NSRect(x: 216, y: 4, width: 19, height: 19)
+    container.addSubview(field)
+    container.addSubview(clear)
+    alert.accessoryView = container
+    alert.window.initialFirstResponder = field
+    return field
+}
+
 
 private struct XMarkShape: Shape {
     func path(in rect: CGRect) -> Path {
@@ -167,14 +192,33 @@ private struct FolderPages<Page: View>: View {
     }
 }
 
-/// 文件夹展开面板：3×3 分页，切页与主窗口共用分页动画。
-/// 分页与否跟随设置里的「多页显示」开关。
+enum FolderLayout {
+    static let columns = 5
+    static let rows = 3
+    static let capacity = columns * rows
+
+    static func pages(_ count: Int) -> Int { max(1, (count + capacity - 1) / capacity) }
+
+    static func range(page: Int, count: Int) -> Range<Int> {
+        let start = min(count, max(0, page) * capacity)
+        return start..<min(start + capacity, count)
+    }
+
+    static func slot(page: Int, row: Int, column: Int) -> Int {
+        page * capacity + min(rows - 1, max(0, row)) * columns + min(columns - 1, max(0, column))
+    }
+}
+
+/// 文件夹独立分页，主网格选择单页滚动时也保持五列三行。
 struct FolderPanel: View {
     let name: String
     let items: [AppItem]
     @ObservedObject var store: LaunchpadStore
     @ObservedObject var settings = SettingsStore.shared
     let iconSize: CGFloat
+    @Binding var pulledOut: Bool
+    @Binding var nameDraft: String?
+    @FocusState private var titleFocused: Bool
     var onClose: () -> Void
     /// 拖出成功后的关闭：不走消失动画，面板直接移除
     var onCloseImmediate: () -> Void = {}
@@ -185,22 +229,20 @@ struct FolderPanel: View {
     /// 点击标题重命名后，通知上层同步面板标题
     var onRenamed: (String) -> Void
 
-    private let cols = 3
-    private let pageSize = 9
-    private let panelW: CGFloat = 390
-    private let pageW: CGFloat = 354
-    private let columnSpacing: CGFloat = 14
+    private let cols = FolderLayout.columns
+    private let columnSpacing: CGFloat = 12
     private let rowSpacing: CGFloat = 6
-    private var columnWidth: CGFloat { (pageW - columnSpacing * CGFloat(cols - 1)) / CGFloat(cols) }
-    private var rowStride: CGFloat { iconSize + 5 + 28 + rowSpacing }
+    private let topInset: CGFloat = 17
+    private let titleHeight: CGFloat = 48
+    private let titleGap: CGFloat = 14
+    private var columnWidth: CGFloat { max(88, iconSize + 26) }
+    private var pageW: CGFloat { CGFloat(cols) * (columnWidth + columnSpacing) - columnSpacing }
+    private var panelW: CGFloat { pageW + 48 }
+    private var rowStride: CGFloat { iconSize + 33 + rowSpacing }
     private var pageStride: CGFloat { pageW + pagingPageGap(iconSpacing: columnWidth + columnSpacing - iconSize) }
-    private var maxRows: Int {
-        guard settings.multiPage else { return 3 }
-        return min(3, max(1, (displayItems.count + cols - 1) / cols))
-    }
-    private var contentH: CGFloat { CGFloat(maxRows) * rowStride + 8 }
+    private var contentH: CGFloat { CGFloat(FolderLayout.rows) * rowStride + topInset }
     private var effectivePanelH: CGFloat {
-        43 + contentH + (folderPageCount > 1 ? 26 : 12)
+        titleHeight + titleGap + contentH + (folderPageCount > 1 ? 26 : 12)
     }
 
     @State private var folderPage = 0
@@ -215,7 +257,6 @@ struct FolderPanel: View {
     /// 面板内排序用的本地顺序（松手才写回 store）
     @State private var localItems: [AppItem] = []
     /// 图标是否已拖出面板（此时弹窗收起，网格接管落点）
-    @State private var pulledOut = false
     /// 面板出现时间：忽略「点开文件夹的那一下」落在遮罩上导致的立即关闭
     @State private var appearedAt = Date.distantPast
     /// 拖出面板时最后一次事件时间：手势被系统取消后强制收尾，避免浮层卡住
@@ -231,24 +272,17 @@ struct FolderPanel: View {
 
     private var displayItems: [AppItem] { localItems.isEmpty ? items : localItems }
 
-    /// 单页开关与文件夹同步：多页开 → 文件夹分页；关 → 全部成员一页滚动
-    private var folderPageCount: Int {
-        guard settings.multiPage else { return 1 }
-        return max(1, (displayItems.count + pageSize - 1) / pageSize)
-    }
+    private var folderPageCount: Int { FolderLayout.pages(displayItems.count) }
 
     private var activePage: Int { min(folderPage, folderPageCount - 1) }
     private var folderOffset: CGFloat { folderTrack.offset.value }
 
     private func items(onPage p: Int) -> [AppItem] {
-        if !settings.multiPage { return displayItems }
-        let start = p * pageSize
-        guard start < displayItems.count else { return [] }
-        return Array(displayItems[start..<min(start + pageSize, displayItems.count)])
+        Array(displayItems[FolderLayout.range(page: p, count: displayItems.count)])
     }
 
     private var canPage: Bool {
-        settings.multiPage && folderPageCount > 1 && draggingApp == nil && !dismissing
+        nameDraft == nil && folderPageCount > 1 && draggingApp == nil && !dismissing && store.removal == nil
     }
 
     private func stopFolderPaging() {
@@ -360,16 +394,15 @@ struct FolderPanel: View {
                       width: panelW, height: effectivePanelH).insetBy(dx: -12, dy: -12)
     }
 
-    /// 面板内拖动：按 3 列网格把图标插到指针所在格子，实时重排
+    /// 面板内拖动：按分页网格把图标插到指针所在格子，实时重排
     private func reorderInside(app: AppItem, point: CGPoint) {
         let r = panelRect()
         let lx = point.x - r.midX + pageW / 2
-        let ly = point.y - r.minY - 55
+        let ly = point.y - r.minY - 12 - titleHeight - titleGap - topInset
         guard lx >= 0, ly >= 0 else { return }
         let col = min(cols - 1, max(0, Int(lx / (columnWidth + columnSpacing))))
         let row = max(0, Int(ly / rowStride))
-        let pageBase = settings.multiPage ? activePage * pageSize : 0
-        let target = min(pageBase + row * cols + col, max(0, displayItems.count - 1))
+        let target = min(FolderLayout.slot(page: activePage, row: row, column: col), max(0, displayItems.count - 1))
         var arr = displayItems
         guard let from = arr.firstIndex(where: { $0.id == app.id }), from != target else { return }
         let moved = arr.remove(at: from)
@@ -406,21 +439,51 @@ struct FolderPanel: View {
         if !wasOut { pulledOut = false }
     }
 
-    /// 打开文件夹后点标题即可重命名（与右键菜单同一套逻辑）
-    private func promptRename() {
-        let alert = NSAlert()
-        alert.messageText = "重命名文件夹"
-        alert.addButton(withTitle: "确定")
-        alert.addButton(withTitle: "取消")
-        let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 220, height: 24))
-        tf.stringValue = name
-        alert.accessoryView = tf
-        if LauncherCommands.runDialog(alert) == .alertFirstButtonReturn {
-            let new = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !new.isEmpty, new != name else { return }
-            store.renameFolder(name, to: new)
-            onRenamed(new)
+    private func commitTitle() {
+        guard let draft = nameDraft else { return }
+        let new = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        nameDraft = nil
+        guard !new.isEmpty, new != name, store.folders[new] == nil,
+              store.folders[name] != nil else { return }
+        store.renameFolder(name, to: new)
+        onRenamed(new)
+    }
+
+    private var folderTitle: some View {
+        HStack(spacing: 10) {
+            if nameDraft != nil {
+                TextField("文件夹名称", text: Binding(
+                    get: { nameDraft ?? name },
+                    set: { if nameDraft != nil { nameDraft = $0 } }
+                ))
+                .textFieldStyle(.plain)
+                .focused($titleFocused)
+                .onAppear { titleFocused = true }
+                .onSubmit { commitTitle() }
+            } else {
+                Button { nameDraft = name } label: {
+                    Text(name).lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("点击重命名文件夹")
+            }
+            if store.isEditingIcons || nameDraft != nil {
+                CircleXButton {
+                    nameDraft = ""
+                    titleFocused = true
+                }
+                .accessibilityLabel("清空文件夹名称")
+            } else {
+                CircleXButton(action: onClose).accessibilityLabel("关闭文件夹")
+            }
         }
+        .font(.system(size: 21, weight: .semibold))
+        .foregroundStyle(.white)
+        .padding(.horizontal, 21)
+        .frame(width: panelW + 18, height: titleHeight)
+        .background { FolderGlass(radius: titleHeight / 2, intensity: settings.glassIntensity) }
     }
 
     private var folderPagingGesture: some Gesture {
@@ -476,28 +539,16 @@ struct FolderPanel: View {
     @ViewBuilder
     private func pageGrid(page: Int) -> some View {
         let list = items(onPage: page)
-        Group {
-            if settings.multiPage {
-                // 预先挂载相邻页的九个格子，让图标在进入裁剪区前完成加载。
-                ZStack(alignment: .topLeading) {
-                    ForEach(Array(list.enumerated()), id: \.element.id) { index, app in
-                        let x = CGFloat(index % cols) * (columnWidth + columnSpacing)
-                        let y = CGFloat(index / cols) * rowStride
-                        folderIcon(app)
-                            .frame(width: columnWidth, height: rowStride - rowSpacing)
-                            .position(x: x + columnWidth / 2, y: y + (rowStride - rowSpacing) / 2)
-                    }
-                }
-                .frame(width: pageW, height: contentH, alignment: .topLeading)
-            } else {
-                LazyVGrid(columns: Array(repeating: SwiftUI.GridItem(.fixed(columnWidth),
-                                                                    spacing: columnSpacing),
-                                         count: cols), spacing: rowSpacing) {
-                    ForEach(list) { app in folderIcon(app) }
-                }
+        ZStack(alignment: .topLeading) {
+            ForEach(Array(list.enumerated()), id: \.element.id) { index, app in
+                let x = CGFloat(index % cols) * (columnWidth + columnSpacing)
+                let y = topInset + CGFloat(index / cols) * rowStride
+                folderIcon(app)
+                    .frame(width: columnWidth, height: rowStride - rowSpacing)
+                    .position(x: x + columnWidth / 2, y: y + (rowStride - rowSpacing) / 2)
             }
         }
-        .frame(width: pageW)
+        .frame(width: pageW, height: contentH, alignment: .topLeading)
         .animation(LauncherMotion.reflow,
                    value: displayItems.map { $0.id })
     }
@@ -508,11 +559,15 @@ struct FolderPanel: View {
             .opacity(isDragging ? 0 : 1)
             .onTapGesture {
                 // 拖出面板时松手的 mouseUp 也可能被当成一次点击
-                guard !pulledOut, draggingApp == nil else { return }
+                guard !pulledOut, draggingApp == nil, !store.isEditingIcons else { return }
                 AppLauncher.launch(app)
                 onCloseImmediate()
             }
             .gesture(folderIconDrag(app))
+            .modifier(EditingIcon(item: .app(app), size: iconSize,
+                active: store.isEditingIcons, paused: store.removal != nil) {
+                    store.removal = AppRemoval($0, folder: name)
+                })
             .contextMenu {
                 AppActionsMenu(app: app, store: store, folder: name,
                                afterOpen: onCloseImmediate, afterRemoval: onClose)
@@ -521,7 +576,7 @@ struct FolderPanel: View {
 
     var body: some View {
         ZStack(alignment: .topLeading) {
-            Color.black.opacity(pulledOut ? 0 : LauncherPanelStyle.backdropOpacity)
+            Color.black.opacity(pulledOut ? 0 : 0.15)
                 .ignoresSafeArea()
                 // 拖出后这层全屏遮罩虽然透明，但仍会截获点击；
                 // 一旦失手没关掉面板，整个主网格都会「点不动」。
@@ -529,76 +584,56 @@ struct FolderPanel: View {
                 .onTapGesture {
                     guard !pulledOut, draggingApp == nil,
                           Date().timeIntervalSince(appearedAt) > 0.25 else { return }
-                    onClose()
+                    if nameDraft != nil { commitTitle() } else { onClose() }
                 }
 
-            VStack(spacing: 0) {
-                HStack {
-                    Text(name)
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                        .onTapGesture {
-                            guard !pulledOut else { return }
-                            promptRename()
-                        }
-                        .help("点击重命名文件夹")
-                    Spacer()
-                    CircleXButton(action: {
-                        guard !pulledOut else { return }
-                        onClose()
-                    })
-                        .padding(.leading, 6)
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 14)
-                .padding(.bottom, 8)
+            VStack(spacing: titleGap) {
+                folderTitle
 
-                // 图标直接浮在面板的液态玻璃上，不再给格子 / 内容区垫矩形玻璃底片
-                Group {
-                    if settings.multiPage {
-                        FolderPages(track: folderTrack, count: folderPageCount,
-                                    width: pageW, height: contentH, stride: pageStride) { page in
-                            pageGrid(page: page)
+                VStack(spacing: 0) {
+                    // 图标直接浮在面板的液态玻璃上，不再给格子 / 内容区垫矩形玻璃底片
+                    FolderPages(track: folderTrack, count: folderPageCount,
+                                width: pageW, height: contentH, stride: pageStride) { page in
+                        pageGrid(page: page)
+                    }
+                    .frame(width: pageW, height: contentH)
+                    .contentShape(Rectangle())
+                    .simultaneousGesture(folderPagingGesture)
+                    .padding(.horizontal, 24)
+
+                    if folderPageCount > 1 {
+                        HStack(spacing: 4) {
+                            ForEach(0..<folderPageCount, id: \.self) { i in
+                                Circle()
+                                    .fill(i == (indicatedPage ?? activePage)
+                                          ? Color.white.opacity(0.9)
+                                          : Color.white.opacity(0.32))
+                                    .frame(width: 7, height: 7)
+                                    .padding(5)
+                                    .contentShape(Rectangle())
+                                    .onTapGesture {
+                                        guard !pulledOut else { return }
+                                        switchFolderPage(to: i)
+                                    }
+                            }
                         }
+                        .frame(height: 26)
                     } else {
-                        // 单页：全部成员一页内上下滚动，不分页
-                        ScrollView(.vertical, showsIndicators: false) {
-                            pageGrid(page: 0)
-                        }
+                        Color.clear.frame(height: 12)
                     }
                 }
-                .frame(width: pageW, height: contentH)
-                .contentShape(Rectangle())
-                .simultaneousGesture(folderPagingGesture)
-                .padding(.horizontal, 18)
-
-                if folderPageCount > 1 {
-                    HStack(spacing: 4) {
-                        ForEach(0..<folderPageCount, id: \.self) { i in
-                            Circle()
-                                .fill(i == (indicatedPage ?? activePage)
-                                      ? Color.white.opacity(0.9)
-                                      : Color.white.opacity(0.32))
-                                .frame(width: 7, height: 7)
-                                .padding(5)
-                                .contentShape(Rectangle())
-                                .onTapGesture {
-                                    guard !pulledOut else { return }
-                                    switchFolderPage(to: i)
-                                }
-                        }
+                .frame(width: panelW)
+                .overlay {
+                    if nameDraft != nil {
+                        Color.clear.contentShape(Rectangle()).onTapGesture { commitTitle() }
                     }
-                    .frame(height: 26)
-                } else {
-                    Color.clear.frame(height: 12)
                 }
+                .background { FolderGlass(radius: 42, intensity: settings.glassIntensity) }
             }
-            .frame(width: panelW, height: effectivePanelH)
+            .frame(width: panelW + 18, height: effectivePanelH)
             // 拖出成功后面板还在做消失动画，这期间不再截获任何点击，
             // 否则主网格会短暂「点不动」。面板内排序不触发。
             .allowsHitTesting(!dismissing)
-            .launcherPanelGlass(intensity: CGFloat(settings.glassIntensity))
             .scaleEffect(pulledOut ? 0.6 : (draggingApp == nil ? 1 : 0.94))
             .opacity(pulledOut ? 0 : (draggingApp == nil ? 1 : 0.92))
             // 收尾期间关掉这两条动画，避免 draggedApp / pulledOut 归零时
@@ -622,6 +657,8 @@ struct FolderPanel: View {
             // 被拖出的图标脱离面板，始终跟在鼠标上
             if let app = draggingApp {
                 IconTile(item: .app(app), size: iconSize, showLabel: false)
+                    .modifier(EditingIcon(item: .app(app), size: iconSize, active: store.isEditingIcons,
+                                          paused: false, floating: true) { _ in })
                     .scaleEffect(1.1)
                     .shadow(color: .black.opacity(0.55), radius: 16, y: 10)
                     .position(dragPoint)
@@ -646,10 +683,6 @@ struct FolderPanel: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .pagingInputReset)) { _ in
             stopFolderPaging()
-        }
-        .onChange(of: settings.multiPage) { _, _ in
-            stopFolderPaging()
-            setFolderPosition(page: 0, offset: 0)
         }
         .onReceive(pullTicker) { _ in
             // 面板拖出时会缩放 / 淡出，系统的 DragGesture 可能被直接取消、

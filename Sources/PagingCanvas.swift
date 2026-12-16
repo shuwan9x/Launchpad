@@ -252,6 +252,7 @@ struct PagingSnapshot: Equatable {
     let page: Int
     let grid: GridMetrics
     let darkLabels: Bool
+    let editing: Bool
     let prev: PagingSnapshotPage?
     let current: PagingSnapshotPage
     let next: PagingSnapshotPage?
@@ -263,7 +264,7 @@ struct PagingSnapshot: Equatable {
     let stride: CGFloat
 
     static func == (lhs: PagingSnapshot, rhs: PagingSnapshot) -> Bool {
-        lhs.revision == rhs.revision && lhs.page == rhs.page && lhs.grid == rhs.grid && lhs.darkLabels == rhs.darkLabels
+        lhs.revision == rhs.revision && lhs.page == rhs.page && lhs.grid == rhs.grid && lhs.darkLabels == rhs.darkLabels && lhs.editing == rhs.editing
             && lhs.icon == rhs.icon && lhs.cw == rhs.cw && lhs.ch == rhs.ch
             && lhs.width == rhs.width && lhs.height == rhs.height
             && lhs.stride == rhs.stride
@@ -353,7 +354,7 @@ final class PagingCanvasHostView: NSView {
         if snapshot != newSnapshot {
             snapshot = newSnapshot
             let snap = newSnapshot
-            let slots = [(snap.prev, snap.page - 1), (snap.current, snap.page), (snap.next, snap.page + 1)]
+            let slots = [(snap.current, snap.page), (snap.prev, snap.page - 1), (snap.next, snap.page + 1)]
             let retained = Set(slots.compactMap { $0.0?.index })
             for index in Array(pageViews.keys) where !retained.contains(index) {
                 pageViews.removeValue(forKey: index)?.removeFromSuperview()
@@ -361,7 +362,7 @@ final class PagingCanvasHostView: NSView {
 
             for (content, slot) in slots {
                 guard let content else { continue }
-                let grid = StaticGrid(items: content.items, grid: snap.grid, darkLabels: snap.darkLabels, iconSize: snap.icon, cw: snap.cw, ch: snap.ch)
+                let grid = StaticGrid(items: content.items, grid: snap.grid, darkLabels: snap.darkLabels, editing: snap.editing, iconSize: snap.icon, cw: snap.cw, ch: snap.ch)
                 // 以当前页为原点布局（当前页始终位于 x = 0，完全落在 track.bounds 内），
                 // 避免非首页的 NSHostingView 处于父视图边界外导致首次布局或变换异常。
                 let frame = NSRect(x: CGFloat(slot - snap.page) * snap.stride, y: 0,
@@ -374,7 +375,7 @@ final class PagingCanvasHostView: NSView {
                     view.frame = frame
                     view.wantsLayer = true
                     track.addSubview(view)
-                    view.layoutSubtreeIfNeeded()
+                    if slot == snap.page { view.layoutSubtreeIfNeeded() }
                     pageViews[content.index] = view
                 }
             }

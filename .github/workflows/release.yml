@@ -1,0 +1,26 @@
+name: Publish Launchpad
+on:
+  push:
+    tags: ['v1.1']
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build Apple Silicon installer
+        run: |
+          test "$(uname -m)" = arm64
+          ./make-dmg.sh
+          codesign --verify --strict --deep Launchpad.app
+          hdiutil verify Launchpad-1.1.dmg
+          shasum -a 256 Launchpad-1.1.dmg > SHA256SUMS.txt
+      - name: Publish installer and screenshots
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Launchpad 1.1" --notes-file docs/release-1.1.md Launchpad-1.1.dmg SHA256SUMS.txt docs/images/*.png

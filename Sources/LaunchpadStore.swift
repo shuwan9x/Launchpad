@@ -55,6 +55,12 @@ final class LaunchpadStore: ObservableObject {
     @Published var topOrder: [String] = []
     @Published private(set) var freeLayout = false
     @Published var isEditingIcons = false
+    @Published var removal: AppRemoval?
+
+    func beginEditing() {
+        guard !isEditingIcons else { return }
+        isEditingIcons = true
+    }
     @Published private(set) var hiddenApps: [AppItem] = []
     private var scanRoots: [String] { AppScanner.searchRoots + SettingsStore.shared.extraAppFolders }
 
@@ -124,67 +130,104 @@ final class LaunchpadStore: ObservableObject {
 
     // MARK: - 安装 / 卸载后刷新布局
 
-    @discardableResult
-    func requestUninstall(_ app: AppItem) -> Bool {
-        guard let url = AppUninstaller.applicationURL(for: app) else { return false }
-        let confirmation = NSAlert()
-        confirmation.alertStyle = .warning
-        confirmation.messageText = "卸载“\(app.name)”？"
-        confirmation.informativeText = "应用将移到废纸篓，可在访达中恢复。默认保留应用的数据和设置。\n\n\(url.path)"
-        let candidates = AppUninstaller.supportItems(for: app)
-        let checkboxes = candidates.map { file in
-            NSButton(checkboxWithTitle: file.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"),
-                     target: nil, action: nil)
-        }
-        if !checkboxes.isEmpty {
-            let label = NSTextField(labelWithString: "可以选择同时移到废纸篓的应用数据：")
-            let options = NSStackView(views: [label] + checkboxes)
-            options.orientation = .vertical
-            options.alignment = .leading
-            options.spacing = 5
-            options.frame.size = options.fittingSize
-            confirmation.accessoryView = options
-        }
-        let cancel = confirmation.addButton(withTitle: "取消")
-        cancel.keyEquivalent = "\u{1b}"
-        confirmation.addButton(withTitle: "移到废纸篓").hasDestructiveAction = true
-        guard LauncherCommands.runDialog(confirmation) == .alertSecondButtonReturn else { return false }
+    private var pendingUninstalls = Set<String>()
 
-        do {
-            guard AppUninstaller.applicationURL(for: app) == url else {
-                throw CocoaError(.fileNoSuchFile)
+    func confirmUninstall(_ app: AppItem, viaFinder: Bool, onSuccess: @escaping () -> Void) {
+        guard !pendingUninstalls.contains(app.id) else { return }
+        guard let url = AppUninstaller.applicationURL(for: app) else {
+            LauncherCommands.showError(CocoaError(.fileNoSuchFile))
+            return
+        }
+        guard LauncherCommands.runningInstance(app) == nil else {
+            let warning = NSAlert()
+            warning.messageText = "请先退出“\(app.name)”再删除"
+            warning.addButton(withTitle: "好")
+            LauncherCommands.runDialog(warning)
+            return
+        }
+        let finder = FinderTrash(url)
+        pendingUninstalls.insert(app.id)
+        if viaFinder, let finder {
+            TrashClient.move(finder, app: app) { moved in
+                defer { self.pendingUninstalls.remove(app.id) }
+                if moved || (FinderTrash.id(url) == finder.identity && finder.move(app)) {
+                    self.finishUninstall(app)
+                    onSuccess()
+                }
             }
-            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
-        } catch {
-            let failure = NSAlert()
-            failure.alertStyle = .warning
-            failure.messageText = "无法卸载“\(app.name)”"
-            failure.informativeText = error.localizedDescription
-            failure.addButton(withTitle: "好")
-            LauncherCommands.runDialog(failure)
-            return false
+            return
         }
+        NSWorkspace.shared.recycle([url]) { moved, error in
+            DispatchQueue.main.async {
+                defer { self.pendingUninstalls.remove(app.id) }
+                guard AppUninstaller.didRecycle(url, moved: moved, error: error) else {
+                    if let error, (error as NSError).domain == NSCocoaErrorDomain,
+                       (error as NSError).code == NSUserCancelledError { return }
+                    let failure = NSAlert()
+                    failure.alertStyle = .warning
+                    failure.messageText = "未能确认“\(app.name)”已移到废纸篓"
+                    failure.informativeText = (error?.localizedDescription ?? "应用位置已变化。")
+                        + "\n应用数据已保留。可在访达中检查应用，按系统提示完成移除。"
+                    failure.addButton(withTitle: "好")
+                    failure.addButton(withTitle: "在访达中显示")
+                    if LauncherPermission.denied(error), finder != nil {
+                        failure.messageText = "要通过访达移除“\(app.name)”吗？"
+                        failure.informativeText = "系统拒绝直接移动此 App。访达可能会要求自动化授权或管理员验证。确认移到废纸篓后，将清理此 App 的专属数据。"
+                        failure.buttons.first?.title = "取消"
+                        failure.addButton(withTitle: "通过访达移到废纸篓").hasDestructiveAction = true
+                    } else if LauncherPermission.denied(error), LauncherPermission.manageApps.status() != .allowed {
+                        failure.addButton(withTitle: "前往应用管理")
+                    }
+                    let response = LauncherCommands.runDialog(failure)
+                    if response == .alertThirdButtonReturn {
+                        if let finder {
+                            if finder.move(app) {
+                                self.finishUninstall(app)
+                                onSuccess()
+                            }
+                        } else {
+                            LauncherPermission.manageApps.open()
+                        }
+                    } else if response == .alertSecondButtonReturn {
+                        NotificationCenter.default.post(name: .hideLaunchpad, object: nil)
+                        LauncherCommands.reveal(url)
+                    }
+                    return
+                }
+                self.finishUninstall(app)
+                onSuccess()
+            }
+        }
+    }
 
-        let validSupportItems = Set(AppUninstaller.supportItems(for: app))
+    private func finishUninstall(_ app: AppItem) {
         var failedData: [String] = []
-        for (file, checkbox) in zip(candidates, checkboxes) where checkbox.state == .on {
-            guard validSupportItems.contains(file) else { continue }
+        var deniedData = false
+        for file in AppUninstaller.supportItems(for: app) {
             do { try FileManager.default.trashItem(at: file, resultingItemURL: nil) }
-            catch { failedData.append(file.path) }
+            catch {
+                failedData.append(file.path)
+                deniedData = deniedData || LauncherPermission.denied(error)
+            }
         }
         if !failedData.isEmpty {
             let failure = NSAlert()
             failure.messageText = "部分应用数据未能移到废纸篓"
             failure.informativeText = failedData.joined(separator: "\n")
             failure.addButton(withTitle: "好")
-            LauncherCommands.runDialog(failure)
+            if deniedData {
+                failure.informativeText += "\n部分路径访问受限。完全磁盘访问权限也允许访问其他私人文件，请谨慎开启。"
+                failure.addButton(withTitle: "查看完全磁盘访问权限")
+            }
+            if LauncherCommands.runDialog(failure) == .alertSecondButtonReturn {
+                LauncherPermission.protectedData.open()
+            }
         }
 
         allApps.removeAll { $0.id == app.id }
         AppScanCache.remove(id: app.id)
         rescanAfterUninstall = refreshing
         refreshInstalledApps()
-        return true
     }
 
     /// 判断某个布局项对应的应用是否仍装在机器上。
@@ -386,15 +429,16 @@ final class LaunchpadStore: ObservableObject {
                     })
                 }
             }
+            let terms = FuzzySearch.terms(for: q)
             let scored: [(offset: Int, item: GridItem, score: Int)] = all.enumerated().compactMap { pair in
                 let s: Int?
                 switch pair.element {
                 case .empty: s = nil
                 case .app(let a):
-                    s = FuzzySearch.relevance(query: q, name: a.name, path: a.path,
+                    s = FuzzySearch.relevance(terms: terms, name: a.name, path: a.path,
                                               bundleID: a.bundleID, category: a.category)
                 case .folder(let name, _):
-                    s = FuzzySearch.relevance(query: q, name: name)
+                    s = FuzzySearch.relevance(terms: terms, name: name)
                 }
                 guard let score = s else { return nil }
                 return (pair.offset, pair.element, score)
@@ -814,7 +858,7 @@ final class LaunchpadStore: ObservableObject {
 
     /// 把 drag 拖到 target 上：若 target 是文件夹则加入；否则新建文件夹，位置取 target 原位
     @discardableResult
-    func merge(dragID: String, onto targetID: String) -> Bool {
+    func merge(dragID: String, onto targetID: String, destination: Int? = nil) -> Bool {
         guard dragID != targetID,
               let dragIdx = items.firstIndex(where: { $0.id == dragID }),
               let targetIdx = items.firstIndex(where: { $0.id == targetID }) else { return false }
@@ -822,65 +866,33 @@ final class LaunchpadStore: ObservableObject {
         let target = items[targetIdx]
         guard !drag.isEmptySlot, !target.isEmptySlot else { return false }
 
-        if freeLayout, case .app(let app) = drag {
-            let name: String
-            let members: [AppItem]
-            if case .folder(let existing, let apps) = target {
-                name = existing
-                members = apps + [app]
-            } else {
-                name = uniqueFolderName("\(app.name) & \(target.name)")
-                members = [app] + collectedApps(target)
-            }
+        guard case .app(let app) = drag else { return false }
+        let name: String
+        let members: [AppItem]
+        switch target {
+        case .folder(let existing, let apps):
+            guard !apps.contains(where: { $0.id == app.id }) else { return false }
+            name = existing
+            members = apps + [app]
+        case .app(let first):
+            name = uniqueFolderName("\(first.name) & \(app.name)")
+            members = [first, app]
+        case .empty: return false
+        }
+        folders[name] = members.map(\.id)
+        let folder = GridItem.folder(name: name, items: members)
+        if freeLayout {
             items[dragIdx] = .emptySlot()
-            items[targetIdx] = .folder(name: name, items: members)
-            folders[name] = members.map(\.id)
-            save()
-            return true
+            items[targetIdx] = folder
+        } else {
+            // 以预览中的目标格为准，保留其他应用的相对次序。
+            var updated = items
+            updated.remove(at: max(dragIdx, targetIdx))
+            updated.remove(at: min(dragIdx, targetIdx))
+            updated.insert(folder, at: min(max(0, destination ?? targetIdx), updated.count))
+            items = updated
         }
-
-        if case .folder(let fname, _) = target {
-            guard !drag.isFolder else { return false }   // 文件夹不互相嵌套
-            var ids = folders[fname] ?? []
-            for a in collectedApps(drag) where !ids.contains(a.id) { ids.append(a.id) }
-            folders[fname] = ids
-            let apps = ids.compactMap { resolveApp($0) }
-
-            // 老 Launchpad 行为：被拖程序消失，其它图标顺次补位，
-            // 但目标文件夹必须钉在原来的格子里，不能跟着左移一格。
-            let folderPos = targetIdx
-            items.remove(at: dragIdx)
-            if dragIdx < folderPos {
-                // 删除后文件夹落在 folderPos-1，与后一项交换即可回到原索引，
-                // 后面的元素自然前移填补空位。
-                let cur = folderPos - 1
-                if cur < items.count - 1 { items.swapAt(cur, cur + 1) }
-            }
-            if let idx = items.firstIndex(where: { $0.id == targetID }) {
-                items[idx] = .folder(name: fname, items: apps)
-            }
-            page = min(page, pageCount - 1)
-            save()
-            return true
-        }
-
-        guard !drag.isFolder else { return false }
-
-        var seen = Set<String>()
-        let collected = (collectedApps(drag) + collectedApps(target))
-            .filter { seen.insert($0.id).inserted }
-
-        let base = collected.prefix(2).map { $0.name }.joined(separator: " & ")
-        let name = uniqueFolderName(base)
-
-        let hi = max(dragIdx, targetIdx), lo = min(dragIdx, targetIdx)
-        items.remove(at: hi)
-        items.remove(at: lo)
-        let insertAt = min(lo, items.count)
-
-        folders[name] = collected.map { $0.id }
-        items.insert(.folder(name: name, items: collected), at: insertAt)
-        page = min(page, pageCount - 1)   // 元素减少后避免停留在空页
+        clampPage()
         save()
         return true
     }

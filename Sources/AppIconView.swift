@@ -127,44 +127,17 @@ struct IconTile: View {
 
     private func folderTile(name: String, items: [AppItem], showLabel: Bool) -> some View {
         VStack(spacing: 5) {
-            ZStack {
-                // 文件夹底板改用官方液态玻璃：去掉半透明白板与自绘描边，
-                // 只留极淡底色供玻璃采样，程序缩略图直接浮在玻璃上。
-                // 底板不需要指针跟随，关掉 interactive 少注册一层追踪。
-                RoundedRectangle(cornerRadius: size * 0.2237, style: .continuous)
-                    .fill(Color.white.opacity(0.04))
-                    .glassSurface(intensity: 0.78,
-                                  cornerRadius: size * 0.2237,
-                                  highlight: true,
-                                  interactive: false)
-
-                let preview = Array(items.prefix(9))
-                if !preview.isEmpty {
-                    // 与主网格程序图标对齐：留出按图标比例计算的内边距，
-                    // 3×3 缩略整体居中，不再贴着文件夹边框
-                    let inset = size * 0.105
-                    let sp = size * 0.055
-                    let inner = size - inset * 2
-                    let cell = (inner - sp * 2) / 3
-                    VStack(spacing: sp) {
-                        ForEach(0..<3, id: \.self) { r in
-                            HStack(spacing: sp) {
-                                ForEach(0..<3, id: \.self) { c in
-                                    let idx = r * 3 + c
-                                    if idx < preview.count {
-                                        AsyncIcon(item: preview[idx], size: cell)
-                                    } else {
-                                        Color.clear.frame(width: cell, height: cell)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .frame(width: inner, height: inner)
+            let geometry = FolderPreviewGeometry(size: size)
+            ZStack(alignment: .topLeading) {
+                FolderPreviewGlass()
+                    .frame(width: geometry.side, height: geometry.side)
+                ForEach(Array(items.prefix(9).enumerated()), id: \.element.id) { index, app in
+                    AsyncIcon(item: app, size: geometry.cell)
+                        .offset(geometry.offset(index))
                 }
             }
+            .shadow(color: .black.opacity(0.13), radius: 1.6, y: 1)
             .frame(width: size, height: size)
-            .shadow(color: .black.opacity(0.32), radius: 6, y: 3)
 
             if showLabel {
                 Text(name)
@@ -192,4 +165,19 @@ struct FolderIconView: View {
     let items: [AppItem]
     var size: CGFloat = 80
     var body: some View { IconTile(item: .folder(name: name, items: items), size: size) }
+}
+
+/// 小图标本身含 macOS 透明安全区，按可见轮廓对齐三行三列。
+struct FolderPreviewGeometry {
+    let side: CGFloat
+    var cell: CGFloat { side * 0.25 }
+
+    init(size: CGFloat) { side = size * 0.86 }
+
+    func offset(_ index: Int) -> CGSize {
+        let step = side * 0.25
+        let inset = (side - cell - 2 * step) / 2
+        return CGSize(width: inset + CGFloat(index % 3) * step,
+                      height: inset + CGFloat(index / 3) * step)
+    }
 }

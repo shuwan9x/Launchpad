@@ -3,6 +3,13 @@ import AppKit
 @main
 struct LaunchpadMain {
     static func main() {
+        // 搜索和文件夹重命名都只接受普通文本。初始化 AppKit 前关闭本进程的自动填充推断。
+        UserDefaults.standard.register(defaults: ["NSAutoFillHeuristicControllerEnabled": false])
+        // 新版 AppKit 移除了上面的偏好项。动态查找以兼容没有此入口的系统。
+        if let symbol = dlsym(dlopen(nil, RTLD_LAZY), "SetNSAutoFillHeuristicsEnabled") {
+            typealias SetAutoFillHeuristics = @convention(c) (Bool) -> Void
+            unsafeBitCast(symbol, to: SetAutoFillHeuristics.self)(false)
+        }
         let app = NSApplication.shared
         let delegate = AppDelegate()
         app.delegate = delegate
